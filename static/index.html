@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SpotiFlow — Segregator Playlist & Odkrywanie Muzyki</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-dot"></span>
+      <div>
+        <h1>SpotiFlow</h1>
+        <span class="subtitle">Zero chaosu przy 3000+ utworach</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <div id="user-badge" class="user-badge hidden">
+        <span id="user-name"></span>
+        <span id="user-plan" class="pill"></span>
+        <button id="btn-logout" class="btn btn-ghost btn-sm">Wyloguj</button>
+      </div>
+      <button id="btn-open-settings" class="btn btn-secondary btn-sm">⚙️ Klucze API</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Toast / notifications -->
+    <div id="toast-container" class="toast-container"></div>
+
+    <!-- Setup / Auth Card -->
+    <section id="setup-card" class="card setup-card hidden">
+      <div class="setup-header">
+        <div>
+          <span class="step-pill">Krok 1 z 2</span>
+          <h2>Połącz swoje konto Spotify</h2>
+          <p class="muted">
+            Od 2026 r. własna integracja Spotify API wymaga konta <strong>Spotify Premium</strong> oraz utworzenia własnej aplikacji deweloperskiej (ok. 2 minuty).
+          </p>
+        </div>
+      </div>
+
+      <ol class="setup-steps">
+        <li>
+          Wejdź na <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">developer.spotify.com/dashboard</a> i kliknij <strong>Create app</strong>.
+        </li>
+        <li>
+          W polu <strong>Redirect URIs</strong> wklej dokładnie ten adres (Spotify nie akceptuje już <code>localhost</code>):
+          <div class="copy-row">
+            <code id="redirect-uri-text">http://127.0.0.1:8888/callback</code>
+            <button id="btn-copy-redirect" class="btn btn-secondary btn-sm" type="button">Kopiuj</button>
+          </div>
+        </li>
+        <li>Zaznacz <strong>Web API</strong>, zapisz aplikację i skopiuj swój <strong>Client ID</strong> (Client Secret nie jest potrzebny).</li>
+        <li>Wklej Client ID poniżej i połącz konto:</li>
+      </ol>
+
+      <div class="form-row">
+        <input id="setup-client-id" type="text" placeholder="Wklej Spotify Client ID (np. a1b2c3d4...)" />
+        <button id="btn-save-and-connect" class="btn btn-primary">Zapisz i Połącz ze Spotify</button>
+      </div>
+    </section>
+
+    <!-- Main Workspace (shown when connected) -->
+    <section id="workspace" class="hidden">
+      <!-- Mode Tabs -->
+      <nav class="tabs-bar">
+        <button class="tab-btn active" data-tab="organize">🗂️ Segregacja playlist</button>
+        <button class="tab-btn" data-tab="discover">✨ Odkrywaj nową muzykę</button>
+      </nav>
+
+      <!-- TAB 1: ORGANIZE -->
+      <div id="tab-organize" class="tab-panel active">
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <span class="step-pill">Krok 1</span>
+              <h2>Wybierz playlisty do ogarnięcia</h2>
+              <p class="muted">Zaznacz duże playlisty (lub Polubione), które chcesz wspólnie posegregować tematycznie i oczyścić z duplikatów.</p>
+            </div>
+            <div class="btn-group">
+              <button id="btn-select-big" class="btn btn-secondary btn-sm" title="Zaznacza Twoje playlisty z co najmniej 100 utworami">Zaznacz duże (100+)</button>
+              <button id="btn-sync-playlists" class="btn btn-secondary btn-sm">🔄 Odśwież listę</button>
+            </div>
+          </div>
+
+          <div id="playlists-grid" class="playlists-grid"></div>
+
+          <div class="analyze-bar">
+            <div class="analyze-options">
+              <label class="select-group">
+                <span>Tryb grupowania:</span>
+                <select id="analyze-mode">
+                  <option value="moods" selected>Gotowe Klimaty & Gatunki (Zalecane)</option>
+                  <option value="auto">Auto-Klastry (TF-IDF)</option>
+                </select>
+              </label>
+
+              <label id="num-clusters-wrap" class="select-group hidden">
+                <span>Liczba playlist:</span>
+                <input id="num-clusters" type="number" min="3" max="18" value="8" />
+              </label>
+
+              <label class="checkbox-inline" title="Domyślnie pobieramy gatunki artystów (ok. 15 sek.). Zaznacz, by pobrać też BPM każdego utworu.">
+                <input id="opt-enrich-bpm" type="checkbox" />
+                <span>Pobierz też BPM (wolniejsze)</span>
+              </label>
+
+              <label class="checkbox-inline" title="Wymuś ponowne pobranie utworów ze Spotify zamiast użycia lokalnej pamięci podręcznej.">
+                <input id="opt-force-refresh" type="checkbox" />
+                <span>Odśwież cache</span>
+              </label>
+            </div>
+
+            <button id="btn-analyze" class="btn btn-primary btn-lg" disabled>
+              🚀 Analizuj wybrane (<span id="selected-tracks-total">0</span> utworów)
+            </button>
+          </div>
+
+          <!-- Progress box -->
+          <div id="progress-box" class="progress-box hidden">
+            <div class="progress-top">
+              <span id="progress-message">Przygotowanie...</span>
+              <span id="progress-percent">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="progress-fill" class="progress-fill"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Results Section -->
+        <section id="results-section" class="hidden">
+          <div class="summary-banner card">
+            <div class="summary-stats">
+              <div>
+                <strong id="stat-unique">0</strong>
+                <span>unikalnych utworów</span>
+              </div>
+              <div>
+                <strong id="stat-clusters">0</strong>
+                <span>proponowanych playlist</span>
+              </div>
+              <div>
+                <strong id="stat-dups">0</strong>
+                <span>usuniętych duplikatów</span>
+              </div>
+            </div>
+
+            <div class="summary-actions">
+              <button id="btn-instant-recluster" class="btn btn-secondary btn-sm">⚡ Przelicz układ natychmiast</button>
+              <label class="checkbox-inline">
+                <input id="opt-public-playlists" type="checkbox" />
+                <span>Playlisty publiczne</span>
+              </label>
+              <button id="btn-save-selected-clusters" class="btn btn-primary">
+                💾 Zapisz zaznaczone na Spotify (<span id="checked-clusters-count">0</span>)
+              </button>
+            </div>
+          </div>
+
+          <div id="duplicates-panel" class="card duplicates-panel hidden">
+            <div class="card-header">
+              <h3>🧹 Wykryte duplikaty (automatycznie odfiltrowane)</h3>
+              <button id="btn-toggle-dups" class="btn btn-ghost btn-sm">Pokaż listę</button>
+            </div>
+            <div id="duplicates-list" class="duplicates-list hidden"></div>
+          </div>
+
+          <div id="clusters-grid" class="clusters-grid"></div>
+        </section>
+      </div>
+
+      <!-- TAB 2: DISCOVER -->
+      <div id="tab-discover" class="tab-panel">
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h2>Odkrywaj nową muzykę w Twoim klimacie</h2>
+              <p class="muted">
+                Znajdujemy świeże utwory spoza Twojej biblioteki i od razu sprawdzamy je na Spotify. Kliknij ▶ aby odsłuchać 30s fragmentu na miejscu.
+              </p>
+            </div>
+          </div>
+
+          <div class="discover-controls">
+            <label class="select-group">
+              <span>Źródło inspiracji:</span>
+              <select id="discover-source">
+                <option value="selected">Zaznaczone playlisty z zakładki Segregacja</option>
+                <option value="top">Moje Top Artyści na Spotify</option>
+              </select>
+            </label>
+            <button id="btn-discover" class="btn btn-primary">✨ Szukaj nowych utworów</button>
+          </div>
+
+          <div id="discover-toolbar" class="discover-toolbar hidden">
+            <label class="select-group">
+              <span>Dodawaj wybrane do:</span>
+              <select id="discover-target-playlist"></select>
+            </label>
+            <button id="btn-create-discovery-playlist" class="btn btn-secondary">
+              💾 Utwórz nową playlistę „Odkrycia SpotiFlow” z wyników
+            </button>
+          </div>
+
+          <div id="discover-loading" class="progress-box hidden">
+            <div class="progress-top">
+              <span>Szukam podobnych artystów i sprawdzam dostępność na Spotify...</span>
+            </div>
+          </div>
+
+          <div id="discover-grid" class="discover-grid"></div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog card">
+      <div class="card-header">
+        <h3>⚙️ Ustawienia API</h3>
+        <button id="btn-close-settings" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>Spotify Client ID</span>
+          <input id="cfg-client-id" type="text" placeholder="Wklej nowy Client ID (zostaw puste, aby nie zmieniać)" />
+        </label>
+        <label class="field">
+          <span>Redirect URI (musi być 127.0.0.1)</span>
+          <input id="cfg-redirect-uri" type="text" value="http://127.0.0.1:8888/callback" />
+        </label>
+        <label class="field">
+          <span>Opcjonalnie: Last.fm API Key <small class="muted">(daje jeszcze lepsze tagi nastrojów i rekomendacje)</small></span>
+          <input id="cfg-lastfm-key" type="text" placeholder="Darmowy klucz z last.fm/api/account/create" />
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-save-settings" class="btn btn-primary">Zapisz ustawienia</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sticky Audio Preview Mini-Player -->
+  <footer id="mini-player" class="mini-player hidden">
+    <img id="player-cover" src="" alt="" />
+    <div class="player-meta">
+      <strong id="player-title">-</strong>
+      <span id="player-artist" class="muted">-</span>
+    </div>
+    <audio id="audio-el" controls></audio>
+    <button id="btn-close-player" class="btn btn-ghost btn-sm">✕</button>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
