@@ -774,3 +774,9 @@ select:focus {
   border-color: var(--danger);
   color: #ffb4b0;
 }
+
+.discover-more-wrap {
+  margin-top: 20px;
+  display: flex;
+  justify-content: center;
+}
