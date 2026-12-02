@@ -88,13 +88,32 @@
 
           <div id="playlists-grid" class="playlists-grid"></div>
 
+          <div class="exclude-box">
+            <div class="exclude-header">
+              <strong>🚫 Wyklucz gatunki / klimaty (odfiltruj przed grupowaniem i w Odkrywaniu):</strong>
+            </div>
+            <div id="exclude-presets" class="exclude-chips"></div>
+            <div class="exclude-custom-row">
+              <input
+                id="exclude-keywords"
+                type="text"
+                placeholder="Własne wykluczenia po przecinku (np. hardstyle, disco polo, opera)"
+              />
+            </div>
+            <div id="exclude-suggestions-wrap" class="exclude-suggestions hidden">
+              <span class="muted">Tagi z Twoich playlist (kliknij, żeby wykluczyć, albo wpisz wyżej żeby przefiltrować):</span>
+              <div id="exclude-suggestions" class="exclude-chips"></div>
+            </div>
+          </div>
+
           <div class="analyze-bar">
             <div class="analyze-options">
               <label class="select-group">
                 <span>Tryb grupowania:</span>
                 <select id="analyze-mode">
-                  <option value="moods" selected>Gotowe Klimaty & Gatunki (Zalecane)</option>
-                  <option value="auto">Auto-Klastry (TF-IDF)</option>
+                  <option value="vibes" selected>🎭 Nastroje & Energia (Mood + Tempo)</option>
+                  <option value="moods">🏷️ Gatunki (Klasyczne koszyki)</option>
+                  <option value="auto">🤖 Auto-Klastry (TF-IDF)</option>
                 </select>
               </label>
 
@@ -111,6 +130,34 @@
               <label class="checkbox-inline" title="Wymuś ponowne pobranie utworów ze Spotify zamiast użycia lokalnej pamięci podręcznej.">
                 <input id="opt-force-refresh" type="checkbox" />
                 <span>Odśwież cache</span>
+              </label>
+
+              <label class="checkbox-inline" title="Utwór pasujący do kilku klimatów (np. J-Pop + Elektronika albo Rock + Retro) może trafić na obie playlisty.">
+                <input id="opt-allow-overlap" type="checkbox" checked />
+                <span>Powtarzaj utwory w pasujących klimatach</span>
+              </label>
+
+              <label class="select-group" title="Minimalna liczba utworów, żeby utworzyć playlistę (mniejsze grupy zostaną połączone lub pominięte)">
+                <span>Min. utworów:</span>
+                <input id="opt-min-tracks" type="number" min="1" max="500" value="30" style="width: 90px;" />
+              </label>
+
+              <label class="select-group">
+                <span>Maks. utworów:</span>
+                <input id="opt-max-tracks" type="number" min="5" max="2000" placeholder="bez limitu" style="width: 110px;" />
+              </label>
+
+              <label class="select-group" title="Przybliżony czas trwania jednej playlisty (±5 min)">
+                <span>Maks. czas (min):</span>
+                <input id="opt-max-minutes" type="number" min="10" max="600" placeholder="bez limitu" style="width: 110px;" />
+              </label>
+
+              <label class="select-group">
+                <span>Po przekroczeniu limitu:</span>
+                <select id="opt-limit-mode">
+                  <option value="split" selected>Podziel na części (cz. 1, cz. 2...)</option>
+                  <option value="trim">Przytnij (tylko najlepiej dopasowane)</option>
+                </select>
               </label>
             </div>
 
@@ -137,7 +184,7 @@
             <div class="summary-stats">
               <div>
                 <strong id="stat-unique">0</strong>
-                <span>unikalnych utworów</span>
+                <span>utworów po filtrze</span>
               </div>
               <div>
                 <strong id="stat-clusters">0</strong>
@@ -146,6 +193,10 @@
               <div>
                 <strong id="stat-dups">0</strong>
                 <span>usuniętych duplikatów</span>
+              </div>
+              <div>
+                <strong id="stat-excluded">0</strong>
+                <span>odfiltrowanych</span>
               </div>
             </div>
 
@@ -180,7 +231,7 @@
             <div>
               <h2>Odkrywaj nową muzykę w Twoim klimacie</h2>
               <p class="muted">
-                Znajdujemy świeże utwory spoza Twojej biblioteki i od razu sprawdzamy je na Spotify. Kliknij ▶ aby odsłuchać 30s fragmentu na miejscu.
+                Znajdujemy świeże utwory spoza Twojej biblioteki i od razu sprawdzamy je na Spotify. Kliknij ▶ aby odsłuchać 30s fragmentu na miejscu. Aktywne wykluczenia gatunków działają również tutaj.
               </p>
             </div>
           </div>
@@ -213,6 +264,11 @@
           </div>
 
           <div id="discover-grid" class="discover-grid"></div>
+          <div id="discover-more-wrap" class="discover-more-wrap hidden">
+            <button id="btn-discover-more" class="btn btn-secondary btn-lg">
+              ➕ Dołóż kolejne 24 inne utwory
+            </button>
+          </div>
         </section>
       </div>
     </section>
@@ -236,8 +292,8 @@
           <input id="cfg-redirect-uri" type="text" value="http://127.0.0.1:8888/callback" />
         </label>
         <label class="field">
-          <span>Opcjonalnie: Last.fm API Key <small class="muted">(daje jeszcze lepsze tagi nastrojów i rekomendacje)</small></span>
-          <input id="cfg-lastfm-key" type="text" placeholder="Darmowy klucz z last.fm/api/account/create" />
+          <span>Opcjonalnie: Last.fm API Key <small class="muted">(opcjonalny, jeśli masz starszy klucz)</small></span>
+          <input id="cfg-lastfm-key" type="text" placeholder="Opcjonalny klucz API" />
         </label>
       </div>
       <div class="modal-footer">

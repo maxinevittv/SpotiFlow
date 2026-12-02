@@ -705,3 +705,72 @@ select:focus {
 .toast.error {
   border-left-color: var(--danger);
 }
+.exclude-box {
+  margin-top: 16px;
+  padding: 14px;
+  border-radius: 12px;
+  background: #141414;
+  border: 1px solid var(--border);
+}
+
+.exclude-header {
+  font-size: 0.9rem;
+  margin-bottom: 10px;
+}
+
+.exclude-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.exclude-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 0.82rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.exclude-chip.active {
+  background: rgba(229, 83, 75, 0.18);
+  border-color: var(--danger);
+  color: #ffb4b0;
+}
+
+.exclude-custom-row input {
+  width: 100%;
+}
+.exclude-suggestions {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tag-suggestion-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #1d1d1d;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.tag-suggestion-chip:hover {
+  border-color: var(--text);
+  color: var(--text);
+}
+
+.tag-suggestion-chip.active {
+  background: rgba(229, 83, 75, 0.22);
+  border-color: var(--danger);
+  color: #ffb4b0;
+}

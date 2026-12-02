@@ -1,9 +1,10 @@
-"""Async music enrichment using Deezer Public API (no key) + optional Last.fm API."""
+"""Async music enrichment using Deezer Public API + iTunes track search fallback."""
 
 from __future__ import annotations
 
 import asyncio
 import re
+from collections import Counter
 from typing import Callable
 
 import httpx
@@ -12,12 +13,15 @@ from app import db
 from app.config import load_config
 
 DEEZER_BASE = "https://api.deezer.com"
+ITUNES_BASE = "https://itunes.apple.com/search"
 LASTFM_BASE = "https://ws.audioscrobbler.com/2.0/"
 
 _CLEAN_TITLE_RE = re.compile(
     r"\s*[\(\[](?:feat\.?|ft\.?|with|remaster(?:ed)?|radio edit|deluxe|bonus|live|acoustic|mono|stereo|version).*?[\)\]]",
     re.IGNORECASE,
 )
+
+_AMBIGUOUS_GENRES = {"world", "world music", "international", "latin music", "african music", "music"}
 
 
 def clean_track_title(title: str) -> str:
@@ -43,7 +47,6 @@ async def _deezer_get(client: httpx.AsyncClient, path: str, params: dict | None 
                 return {}
             data = resp.json()
             if isinstance(data, dict) and isinstance(data.get("error"), dict):
-                # Deezer error code 4 = Quota limit exceeded
                 if data["error"].get("code") == 4:
                     await asyncio.sleep(1.5 * (attempt + 1))
                     continue
@@ -52,6 +55,58 @@ async def _deezer_get(client: httpx.AsyncClient, path: str, params: dict | None 
         except httpx.HTTPError:
             await asyncio.sleep(0.5 * (attempt + 1))
     return {}
+
+
+async def _itunes_track_genre(
+    client: httpx.AsyncClient,
+    sem: asyncio.Semaphore,
+    artist_name: str,
+    sample_title: str = "",
+) -> list[str]:
+    """Szuka po artyście + tytule piosenki w iTunes (eliminuje pomyłki typu Yuri/Ado)."""
+    term = f"{artist_name} {sample_title}".strip() if sample_title else artist_name
+    async with sem:
+        for attempt in range(3):
+            try:
+                resp = await client.get(
+                    ITUNES_BASE,
+                    params={"term": term, "media": "music", "entity": "song", "limit": 5},
+                )
+                if resp.status_code in (403, 429):
+                    await asyncio.sleep(1.2 * (attempt + 1))
+                    continue
+                if resp.status_code != 200:
+                    return []
+                data = resp.json()
+                results = data.get("results") or []
+                target_artist = artist_name.strip().lower()
+                target_title = sample_title.strip().lower()
+
+                genre_counts: Counter[str] = Counter()
+                for item in results:
+                    it_artist = (item.get("artistName") or "").strip().lower()
+                    it_title = (item.get("trackName") or "").strip().lower()
+                    genre = (item.get("primaryGenreName") or "").strip()
+                    if not genre:
+                        continue
+                    artist_match = target_artist in it_artist or it_artist in target_artist
+                    title_match = bool(target_title) and (target_title in it_title or it_title in target_title)
+                    if artist_match and (title_match or not target_title):
+                        genre_counts[genre] += 2
+                    elif artist_match:
+                        genre_counts[genre] += 1
+
+                if genre_counts:
+                    return [g for g, _ in genre_counts.most_common(2)]
+
+                for item in results:
+                    genre = (item.get("primaryGenreName") or "").strip()
+                    if genre:
+                        return [genre]
+                return []
+            except (httpx.HTTPError, ValueError):
+                await asyncio.sleep(0.5 * (attempt + 1))
+    return []
 
 
 async def _lastfm_get(client: httpx.AsyncClient, api_key: str, method: str, **kwargs: str) -> dict:
@@ -71,7 +126,9 @@ async def _lastfm_get(client: httpx.AsyncClient, api_key: str, method: str, **kw
 async def _enrich_single_artist(
     client: httpx.AsyncClient,
     sem: asyncio.Semaphore,
+    itunes_sem: asyncio.Semaphore,
     artist_name: str,
+    sample_title: str,
     lastfm_key: str,
 ) -> None:
     async with sem:
@@ -80,11 +137,18 @@ async def _enrich_single_artist(
         related: list[dict] = []
         tags: list[str] = []
 
-        # 1. Deezer artist search -> top track album genres + related artists
-        search_res = await _deezer_get(client, "/search/artist", {"q": artist_name, "limit": 1})
+        search_res = await _deezer_get(client, "/search/artist", {"q": artist_name, "limit": 3})
         artists_data = search_res.get("data") or []
-        if artists_data:
+        best = None
+        target_low = artist_name.strip().lower()
+        for cand in artists_data:
+            if (cand.get("name") or "").strip().lower() == target_low:
+                best = cand
+                break
+        if best is None and artists_data:
             best = artists_data[0]
+
+        if best:
             deezer_artist_id = str(best.get("id") or "")
             if deezer_artist_id:
                 top_task = _deezer_get(client, f"/artist/{deezer_artist_id}/top", {"limit": 5})
@@ -93,6 +157,7 @@ async def _enrich_single_artist(
 
                 top_tracks = top_res.get("data") or []
                 checked_albums: set[str] = set()
+                genre_votes: Counter[str] = Counter()
                 for tr in top_tracks:
                     album_id = (tr.get("album") or {}).get("id")
                     if not album_id or str(album_id) in checked_albums:
@@ -100,14 +165,15 @@ async def _enrich_single_artist(
                     checked_albums.add(str(album_id))
                     album_res = await _deezer_get(client, f"/album/{album_id}")
                     genres_data = (album_res.get("genres") or {}).get("data") or []
-                    genres = [
-                        g.get("name", "").strip()
-                        for g in genres_data
-                        if g.get("name")
-                    ]
-                    if genres or len(checked_albums) >= 3:
+                    for g in genres_data:
+                        g_name = (g.get("name") or "").strip()
+                        if g_name:
+                            genre_votes[g_name] += 1
+                    if len(checked_albums) >= 4:
                         break
-                    
+
+                genres = [g for g, _ in genre_votes.most_common(3)]
+
                 for rel in rel_res.get("data") or []:
                     if rel.get("id") and rel.get("name"):
                         related.append(
@@ -118,7 +184,16 @@ async def _enrich_single_artist(
                             }
                         )
 
-        # 2. Optional Last.fm mood/genre tags
+        # Fallback do iTunes (po artyście + tytule!) jeśli Deezer nic nie ma albo zwrócił ogólne World/Latin
+        has_ambiguous = bool(genres) and all(g.lower() in _AMBIGUOUS_GENRES for g in genres)
+        if not genres or has_ambiguous:
+            itunes_genres = await _itunes_track_genre(client, itunes_sem, artist_name, sample_title)
+            if itunes_genres:
+                if has_ambiguous:
+                    genres = list(dict.fromkeys(itunes_genres + genres))
+                else:
+                    genres = itunes_genres
+
         if lastfm_key:
             lfm_res = await _lastfm_get(
                 client, lastfm_key, "artist.getTopTags", artist=artist_name, autocorrect="1"
@@ -137,6 +212,7 @@ async def _enrich_single_artist(
             tags=tags,
             genres=genres,
             related=related,
+            source="v3",
         )
 
 
@@ -204,39 +280,68 @@ async def _enrich_single_track(
         }
 
 
+def _needs_artist_enrichment(artist_name: str, force_refresh: bool = False) -> bool:
+    if force_refresh:
+        return True
+    cached = db.get_artist_enrichment(artist_name)
+    if not cached:
+        return True
+    if cached.get("source") != "v3":
+        # Odśwież stare wpisy bez gatunków albo z niejednoznacznym "World"/"Latin"
+        genres_low = [g.lower() for g in (cached.get("genres") or [])]
+        if not genres_low or any(g in _AMBIGUOUS_GENRES for g in genres_low):
+            return True
+    return False
+
+
 async def enrich_playlist_tracks(
     tracks: list[dict],
     enrich_track_bpm: bool = False,
-    max_track_details: int = 500,
+    max_track_details: int = 1500,
+    force_refresh: bool = False,
     progress_cb: Callable[[str, int, int], None] | None = None,
 ) -> dict:
     """Enrich unique artists (fast) and optionally track BPM/previews."""
     cfg = load_config()
     lastfm_key = cfg.lastfm_api_key
 
-    # Deduplicate artists
-    unique_artists = list(
-        dict.fromkeys(t["primary_artist"].strip() for t in tracks if t.get("primary_artist"))
-    )
-    uncached_artists = [a for a in unique_artists if not db.get_artist_enrichment(a)]
+    sample_title_by_artist: dict[str, str] = {}
+    unique_artists: list[str] = []
+    seen_artists: set[str] = set()
+    for t in tracks:
+        a = (t.get("primary_artist") or "").strip()
+        if not a:
+            continue
+        if a not in sample_title_by_artist and t.get("name"):
+            sample_title_by_artist[a] = clean_track_title(t["name"])
+        if a not in seen_artists:
+            seen_artists.add(a)
+            unique_artists.append(a)
+
+    uncached_artists = [a for a in unique_artists if _needs_artist_enrichment(a, force_refresh=force_refresh)]
 
     if progress_cb:
         progress_cb("artists", 0, len(uncached_artists))
 
     sem = asyncio.Semaphore(6)
+    itunes_sem = asyncio.Semaphore(3)
     async with httpx.AsyncClient(timeout=15.0) as client:
         done = 0
         batch_size = 24
         for i in range(0, len(uncached_artists), batch_size):
             batch = uncached_artists[i : i + batch_size]
             await asyncio.gather(
-                *[_enrich_single_artist(client, sem, a, lastfm_key) for a in batch]
+                *[
+                    _enrich_single_artist(
+                        client, sem, itunes_sem, a, sample_title_by_artist.get(a, ""), lastfm_key
+                    )
+                    for a in batch
+                ]
             )
             done += len(batch)
             if progress_cb:
                 progress_cb("artists", done, len(uncached_artists))
 
-        # Track-level BPM/preview enrichment for tracks missing track_enriched_at
         tracks_done = 0
         if enrich_track_bpm:
             seen_ids: set[str] = set()
@@ -245,7 +350,7 @@ async def enrich_playlist_tracks(
                 if t["id"] in seen_ids:
                     continue
                 seen_ids.add(t["id"])
-                if not t.get("track_enriched_at"):
+                if force_refresh or not t.get("track_enriched_at"):
                     uncached_tracks.append(t)
             target_tracks = uncached_tracks[:max_track_details]
             if progress_cb:

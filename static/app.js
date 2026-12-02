@@ -4,11 +4,13 @@ const state = {
   selectedPlaylistIds: new Set(),
   exclusionPresets: [],
   excludedPresets: new Set(),
+  availableTags: [],
   clusters: [],
   checkedClusters: new Set(),
   duplicates: null,
   recommendations: [],
   pollTimer: null,
+  lastDiscoverSeedArtists: null,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -106,6 +108,7 @@ function bindEvents() {
     $("#num-clusters-wrap").classList.toggle("hidden", !isAuto);
   });
 
+  $("#exclude-keywords")?.addEventListener("input", () => renderExcludeSuggestions());
   $("#btn-sync-playlists").addEventListener("click", syncPlaylists);
   $("#btn-select-big").addEventListener("click", selectBigPlaylists);
   $("#btn-analyze").addEventListener("click", startAnalyze);
@@ -115,7 +118,9 @@ function bindEvents() {
     $("#duplicates-list").classList.toggle("hidden");
   });
 
-  $("#btn-discover").addEventListener("click", () => runDiscover());
+ $("#btn-discover-more")?.addEventListener("click", () =>
+  runDiscover(state.lastDiscoverSeedArtists, true)
+);
   $("#btn-create-discovery-playlist").addEventListener("click", createDiscoveryPlaylist);
   $("#btn-close-player").addEventListener("click", () => {
     $("#audio-el").pause();
@@ -183,6 +188,89 @@ function getExclusionPayload() {
     .map((s) => s.trim())
     .filter(Boolean);
   return { exclude_presets, exclude_keywords };
+}
+
+function getGroupingOptions() {
+  const maxTracksVal = $("#opt-max-tracks")?.value?.trim();
+  const maxMinutesVal = $("#opt-max-minutes")?.value?.trim();
+  const minTracksVal = $("#opt-min-tracks")?.value?.trim();
+  return {
+    allow_overlap: Boolean($("#opt-allow-overlap")?.checked),
+    min_cluster_size: minTracksVal ? Number(minTracksVal) : 30,
+    max_tracks: maxTracksVal ? Number(maxTracksVal) : null,
+    max_duration_minutes: maxMinutesVal ? Number(maxMinutesVal) : null,
+    limit_mode: $("#opt-limit-mode")?.value || "split",
+  };
+}
+
+async function refreshAvailableTags() {
+  const playlistIds = Array.from(state.selectedPlaylistIds);
+  if (playlistIds.length === 0) {
+    state.availableTags = [];
+    renderExcludeSuggestions();
+    return;
+  }
+  try {
+    const res = await api("/api/tags", {
+      method: "POST",
+      body: JSON.stringify({ playlist_ids: playlistIds }),
+    });
+    state.availableTags = res.tags || [];
+    renderExcludeSuggestions();
+  } catch {
+    // brak cache przed pierwszą analizą
+  }
+}
+
+function toggleCustomKeyword(tag, replaceLastPartial = false) {
+  const input = $("#exclude-keywords");
+  if (!input) return;
+  const rawParts = input.value.split(",");
+  const lastRaw = (rawParts[rawParts.length - 1] || "").trim().toLowerCase();
+
+  let list = rawParts.map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (replaceLastPartial && lastRaw && tag.includes(lastRaw) && lastRaw !== tag) {
+    list[list.length - 1] = tag;
+    list = Array.from(new Set(list));
+  } else if (list.includes(tag)) {
+    list = list.filter((x) => x !== tag);
+  } else {
+    list.push(tag);
+  }
+  input.value = list.join(", ");
+  renderExcludeSuggestions();
+}
+
+function renderExcludeSuggestions() {
+  const wrap = $("#exclude-suggestions-wrap");
+  const box = $("#exclude-suggestions");
+  if (!wrap || !box) return;
+
+  if (!state.availableTags || state.availableTags.length === 0) {
+    wrap.classList.add("hidden");
+    return;
+  }
+  wrap.classList.remove("hidden");
+
+  const rawValue = $("#exclude-keywords")?.value || "";
+  const parts = rawValue.split(",");
+  const activeSet = new Set(parts.map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const lastFragment = (parts[parts.length - 1] || "").trim().toLowerCase();
+  const isTypingFragment = lastFragment.length >= 2 && !state.availableTags.some((t) => t.tag === lastFragment);
+
+  const visibleTags = isTypingFragment
+    ? state.availableTags.filter((item) => item.tag.includes(lastFragment) || activeSet.has(item.tag))
+    : state.availableTags;
+
+  box.innerHTML = "";
+  for (const item of visibleTags.slice(0, 36)) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `tag-suggestion-chip ${activeSet.has(item.tag) ? "active" : ""}`;
+    btn.textContent = `${item.tag} (${item.count})`;
+    btn.addEventListener("click", () => toggleCustomKeyword(item.tag, isTypingFragment));
+    box.appendChild(btn);
+  }
 }
 
 async function loadPlaylists() {
@@ -283,6 +371,7 @@ function updateSelectedTotal() {
   }
   $("#selected-tracks-total").textContent = total;
   $("#btn-analyze").disabled = state.selectedPlaylistIds.size === 0;
+  refreshAvailableTags();
 }
 
 async function startAnalyze() {
@@ -302,6 +391,7 @@ async function startAnalyze() {
         force_refresh: $("#opt-force-refresh").checked,
         enrich_bpm: $("#opt-enrich-bpm").checked,
         ...getExclusionPayload(),
+        ...getGroupingOptions(),
       }),
     });
     pollJob(res.job_id);
@@ -353,6 +443,7 @@ async function instantRecluster() {
         mode: $("#analyze-mode").value,
         num_clusters: Number($("#num-clusters").value || 8),
         ...getExclusionPayload(),
+        ...getGroupingOptions(),
       }),
     });
     applyClusterResult(res);
@@ -367,6 +458,11 @@ function applyClusterResult(result) {
   state.duplicates = result.duplicates || null;
   state.checkedClusters = new Set(state.clusters.map((c) => c.cluster_id));
 
+  if (Array.isArray(result.available_tags)) {
+    state.availableTags = result.available_tags;
+    renderExcludeSuggestions();
+  }
+
   $("#results-section").classList.remove("hidden");
   $("#stat-unique").textContent = result.filtered_tracks_count ?? result.total_unique_tracks ?? 0;
   $("#stat-clusters").textContent = state.clusters.length;
@@ -374,6 +470,10 @@ function applyClusterResult(result) {
   $("#stat-dups").textContent = dupCount;
   if ($("#stat-excluded")) {
     $("#stat-excluded").textContent = result.excluded_count || 0;
+  }
+
+  if ((result.skipped_small_count || 0) > 0) {
+    toast(`Pominięto ${result.skipped_small_count} pojedynczych utworów poniżej minimum (${$("#opt-min-tracks")?.value || 30}).`);
   }
 
   const dupPanel = $("#duplicates-panel");
@@ -393,6 +493,15 @@ function applyClusterResult(result) {
   renderClusters();
 }
 
+function formatDuration(ms) {
+  if (!ms) return "";
+  const totalMin = Math.round(ms / 60000);
+  if (totalMin < 60) return `~${totalMin} min`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m > 0 ? `~${h} godz. ${m} min` : `~${h} godz.`;
+}
+
 function renderClusters() {
   const grid = $("#clusters-grid");
   grid.innerHTML = "";
@@ -403,6 +512,7 @@ function renderClusters() {
     card.className = "cluster-card";
 
     const checked = state.checkedClusters.has(c.cluster_id) ? "checked" : "";
+    const durText = formatDuration(c.total_duration_ms);
     const bpmText = c.bpm_avg ? `~${c.bpm_avg} BPM (${c.bpm_min}-${c.bpm_max})` : "";
     const yearText = c.year_min ? `${c.year_min}–${c.year_max}` : "";
     const tagsHtml = [
@@ -415,7 +525,7 @@ function renderClusters() {
       <div class="cluster-top">
         <input type="checkbox" class="cluster-check" ${checked} />
         <input type="text" class="cluster-title-input" value="${escapeHtml(c.title)}" />
-        <span class="pill">${c.tracks.length} utw.</span>
+        <span class="pill">${c.tracks.length} utw.${durText ? ` • ${durText}` : ""}</span>
       </div>
       <div class="muted">${escapeHtml(c.description || "")}</div>
       <div class="tag-row">${tagsHtml}</div>
@@ -423,6 +533,7 @@ function renderClusters() {
       <div class="btn-group">
         <button class="btn btn-secondary btn-sm btn-toggle-tracks">👁️ Podgląd utworów</button>
         <button class="btn btn-secondary btn-sm btn-cluster-discover">✨ Odkryj podobne</button>
+        <button class="btn btn-secondary btn-sm btn-export-csv">📥 CSV</button>
         <button class="btn btn-primary btn-sm btn-save-one">💾 Zapisz na Spotify</button>
       </div>
       <div class="cluster-tracks hidden"></div>
@@ -450,6 +561,10 @@ function renderClusters() {
     card.querySelector(".btn-cluster-discover").addEventListener("click", () => {
       document.querySelector('[data-tab="discover"]').click();
       runDiscover(c.sample_artists || []);
+    });
+
+    card.querySelector(".btn-export-csv").addEventListener("click", () => {
+      downloadClusterCsv(c);
     });
 
     card.querySelector(".btn-save-one").addEventListener("click", async () => {
@@ -543,11 +658,31 @@ async function saveClustersToSpotify(clusters) {
   }
 }
 
-async function runDiscover(seedArtists = null) {
+async function runDiscover(seedArtists = null, append = false) {
   const source = $("#discover-source").value;
   const playlistIds = source === "selected" ? Array.from(state.selectedPlaylistIds) : [];
-  $("#discover-loading").classList.remove("hidden");
-  $("#discover-grid").innerHTML = "";
+
+  if (!append) {
+    state.lastDiscoverSeedArtists = seedArtists;
+    state.recommendations = [];
+    $("#discover-grid").innerHTML = "";
+    $("#discover-more-wrap")?.classList.add("hidden");
+    $("#discover-loading").classList.remove("hidden");
+  } else {
+    const moreBtn = $("#btn-discover-more");
+    if (moreBtn) {
+      moreBtn.disabled = true;
+      moreBtn.textContent = "⏳ Szukam kolejnych 24 utworów...";
+    }
+  }
+
+  const exclude_items = append
+    ? state.recommendations.map((r) => ({
+        id: r.id || "",
+        artist: r.primary_artist || "",
+        name: r.name || "",
+      }))
+    : [];
 
   try {
     const res = await api("/api/discover", {
@@ -556,24 +691,49 @@ async function runDiscover(seedArtists = null) {
         playlist_ids: playlistIds,
         seed_artists: seedArtists || [],
         limit: 24,
+        exclude_items,
         ...getExclusionPayload(),
       }),
     });
-    state.recommendations = res.recommendations || [];
+    const fresh = res.recommendations || [];
+    if (append) {
+      const existingIds = new Set(state.recommendations.map((r) => r.id));
+      const uniqueFresh = fresh.filter((r) => !existingIds.has(r.id));
+      state.recommendations = [...state.recommendations, ...uniqueFresh];
+      if (uniqueFresh.length === 0) {
+        toast("Nie znaleziono już kolejnych nowych utworów dla tego źródła.", true);
+      } else {
+        toast(`Dołożono ${uniqueFresh.length} nowych utworów (razem ${state.recommendations.length})!`);
+      }
+    } else {
+      state.recommendations = fresh;
+    }
     renderRecommendations();
   } catch (e) {
     toast(e.message, true);
   } finally {
     $("#discover-loading").classList.add("hidden");
+    const moreBtn = $("#btn-discover-more");
+    if (moreBtn) {
+      moreBtn.disabled = false;
+      moreBtn.textContent = "➕ Dołóż kolejne 24 inne utwory";
+    }
   }
 }
 
 function renderRecommendations() {
   const grid = $("#discover-grid");
   grid.innerHTML = "";
-  $("#discover-toolbar").classList.toggle("hidden", state.recommendations.length === 0);
+  const hasRecs = state.recommendations.length > 0;
+  $("#discover-toolbar").classList.toggle("hidden", !hasRecs);
+  $("#discover-more-wrap")?.classList.toggle("hidden", !hasRecs);
 
-  if (state.recommendations.length === 0) {
+  const createBtn = $("#btn-create-discovery-playlist");
+  if (createBtn) {
+    createBtn.textContent = `💾 Utwórz nową playlistę „Odkrycia SpotiFlow” (${state.recommendations.length} utw.)`;
+  }
+
+  if (!hasRecs) {
     grid.innerHTML = `<p class="muted">Nie znaleziono propozycji — upewnij się, że zaznaczyłeś playlisty lub masz historię słuchania na Spotify.</p>`;
     return;
   }
@@ -670,6 +830,33 @@ function escapeHtml(str) {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+function csvEscape(val) {
+  const s = String(val ?? "");
+  return `"${s.replaceAll('"', '""')}"`;
+}
+
+function downloadClusterCsv(cluster) {
+  const header = ["Wykonawca", "Tytuł", "Płyta", "Rok wydania", "Genre"];
+  const rows = cluster.tracks.map((t) => [
+    t.primary_artist || (t.artists || []).join(", "),
+    t.name || "",
+    t.album_name || "",
+    t.release_year || "",
+    (t.tags || []).join(" / "),
+  ]);
+  const csvBody = [header, ...rows].map((row) => row.map(csvEscape).join(",")).join("\r\n");
+  const blob = new Blob(["\uFEFF" + csvBody], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const safeName = (cluster.title || "playlista").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 60);
+  a.href = url;
+  a.download = `${safeName}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 init();

@@ -41,21 +41,35 @@ class ConfigPayload(BaseModel):
 
 class AnalyzePayload(BaseModel):
     playlist_ids: list[str] = Field(min_length=1)
-    mode: str = "moods"
+    mode: str = "vibes"
     num_clusters: int = Field(default=8, ge=2, le=20)
     force_refresh: bool = False
     enrich_bpm: bool = False
     exclude_presets: list[str] = Field(default_factory=list)
     exclude_keywords: list[str] = Field(default_factory=list)
+    allow_overlap: bool = True
+    min_cluster_size: int = Field(default=30, ge=1, le=500)
+    max_tracks: int | None = Field(default=None, ge=5, le=2000)
+    max_duration_minutes: int | None = Field(default=None, ge=10, le=600)
+    limit_mode: str = "split"
 
 
 class ReclusterPayload(BaseModel):
     playlist_ids: list[str] = Field(min_length=1)
-    mode: str = "moods"
+    mode: str = "vibes"
     num_clusters: int = Field(default=8, ge=2, le=20)
-    split_large_buckets: bool = True
+    split_large_buckets: bool = False
     exclude_presets: list[str] = Field(default_factory=list)
     exclude_keywords: list[str] = Field(default_factory=list)
+    allow_overlap: bool = True
+    min_cluster_size: int = Field(default=30, ge=1, le=500)
+    max_tracks: int | None = Field(default=None, ge=5, le=2000)
+    max_duration_minutes: int | None = Field(default=None, ge=10, le=600)
+    limit_mode: str = "split"
+
+
+class TagsLookupPayload(BaseModel):
+    playlist_ids: list[str] = Field(default_factory=list)
 
 
 class PlaylistCreateItem(BaseModel):
@@ -79,6 +93,12 @@ class DiscoverPayload(BaseModel):
     limit: int = Field(default=24, ge=5, le=50)
     exclude_presets: list[str] = Field(default_factory=list)
     exclude_keywords: list[str] = Field(default_factory=list)
+    exclude_items: list[DiscoverExcludeItem] = Field(default_factory=list)
+
+class DiscoverExcludeItem(BaseModel):
+    id: str = ""
+    artist: str = ""
+    name: str = ""
 
 
 @app.get("/")
@@ -219,7 +239,8 @@ async def _run_analyze_job(job_id: str, payload: AnalyzePayload) -> None:
         enrich_stats = await enrichment.enrich_playlist_tracks(
             tracks,
             enrich_track_bpm=payload.enrich_bpm,
-            max_track_details=600,
+            max_track_details=1500,
+            force_refresh=payload.force_refresh,
             progress_cb=_on_enrich,
         )
 
@@ -231,8 +252,13 @@ async def _run_analyze_job(job_id: str, payload: AnalyzePayload) -> None:
             enriched_tracks,
             mode=payload.mode,
             num_clusters=payload.num_clusters,
+            min_cluster_size=payload.min_cluster_size,
             exclude_presets=payload.exclude_presets,
             exclude_keywords=payload.exclude_keywords,
+            allow_overlap=payload.allow_overlap,
+            max_tracks=payload.max_tracks,
+            max_duration_minutes=payload.max_duration_minutes,
+            limit_mode=payload.limit_mode,
         )
         result["enrichment_stats"] = enrich_stats
         job["result"] = result
@@ -272,6 +298,14 @@ async def get_job_status(job_id: str):
     return job
 
 
+@app.post("/api/tags")
+async def get_available_tags(payload: TagsLookupPayload):
+    if not payload.playlist_ids:
+        return {"tags": []}
+    tracks = db.get_tracks_for_playlists(payload.playlist_ids)
+    return {"tags": clustering.collect_available_tags(tracks)}
+
+
 @app.post("/api/recluster")
 async def recluster_cached(payload: ReclusterPayload):
     tracks = db.get_tracks_for_playlists(payload.playlist_ids)
@@ -284,9 +318,14 @@ async def recluster_cached(payload: ReclusterPayload):
         tracks,
         mode=payload.mode,
         num_clusters=payload.num_clusters,
+        min_cluster_size=payload.min_cluster_size,
         split_large_buckets=payload.split_large_buckets,
         exclude_presets=payload.exclude_presets,
         exclude_keywords=payload.exclude_keywords,
+        allow_overlap=payload.allow_overlap,
+        max_tracks=payload.max_tracks,
+        max_duration_minutes=payload.max_duration_minutes,
+        limit_mode=payload.limit_mode,
     )
 
 
@@ -330,6 +369,7 @@ async def discover_music(payload: DiscoverPayload):
             resolve_spotify=True,
             exclude_presets=payload.exclude_presets,
             exclude_keywords=payload.exclude_keywords,
+            exclude_items=[item.model_dump() for item in payload.exclude_items],
         )
     except spotify.SpotifyAPIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc

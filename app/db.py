@@ -89,7 +89,12 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 enriched_at REAL
             );
             """
+
         )
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(artist_enrichment)").fetchall()}
+        if "source" not in cols:
+            conn.execute("ALTER TABLE artist_enrichment ADD COLUMN source TEXT DEFAULT ''")    
+        
 
 
 @contextmanager
@@ -342,6 +347,7 @@ def save_artist_enrichment(
     tags: list[str] | None = None,
     genres: list[str] | None = None,
     related: list[dict] | None = None,
+    source: str = "v2",
     db_path: Path = DB_PATH,
 ) -> None:
     key = artist_name.strip().lower()
@@ -349,13 +355,14 @@ def save_artist_enrichment(
         conn.execute(
             """
             INSERT INTO artist_enrichment (
-                artist_key, artist_name, deezer_artist_id, tags_json, genres_json, related_json, enriched_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                artist_key, artist_name, deezer_artist_id, tags_json, genres_json, related_json, source, enriched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(artist_key) DO UPDATE SET
                 deezer_artist_id=COALESCE(excluded.deezer_artist_id, artist_enrichment.deezer_artist_id),
                 tags_json=CASE WHEN excluded.tags_json != '[]' THEN excluded.tags_json ELSE artist_enrichment.tags_json END,
                 genres_json=CASE WHEN excluded.genres_json != '[]' THEN excluded.genres_json ELSE artist_enrichment.genres_json END,
                 related_json=CASE WHEN excluded.related_json != '[]' THEN excluded.related_json ELSE artist_enrichment.related_json END,
+                source=excluded.source,
                 enriched_at=excluded.enriched_at
             """,
             (
@@ -365,6 +372,7 @@ def save_artist_enrichment(
                 json.dumps(tags or [], ensure_ascii=False),
                 json.dumps(genres or [], ensure_ascii=False),
                 json.dumps(related or [], ensure_ascii=False),
+                source,
                 time.time(),
             ),
         )
