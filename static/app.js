@@ -11,6 +11,7 @@ const state = {
   recommendations: [],
   pollTimer: null,
   lastDiscoverSeedArtists: null,
+  lastDiscoverSeedTrackIds: [],
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -37,10 +38,15 @@ async function api(url, options = {}) {
 
 async function init() {
   bindEvents();
+  $("#num-clusters-wrap")?.classList.toggle(
+    "hidden",
+    !["auto", "ai_vibes"].includes($("#analyze-mode")?.value)
+  );
   await refreshStatus();
 }
 
 function bindEvents() {
+  $("#exportify-files")?.addEventListener("change", handleExportifyUpload);
   $("#btn-copy-redirect").addEventListener("click", () => {
     navigator.clipboard.writeText($("#redirect-uri-text").textContent);
     toast("Skopiowano Redirect URI!");
@@ -70,6 +76,11 @@ function bindEvents() {
 
   $("#btn-open-settings").addEventListener("click", () => {
     $("#cfg-redirect-uri").value = state.status?.config?.redirect_uri || "http://127.0.0.1:8888/callback";
+    $("#cfg-llm-base-url").value = state.status?.config?.llm_base_url || "";
+    $("#cfg-llm-model").value = state.status?.config?.llm_model || "";
+    $("#cfg-llm-key").placeholder = state.status?.config?.has_llm_api_key
+      ? "Klucz zapisany (zostaw puste, aby nie zmieniać)"
+      : "sk-or-... (zostaw puste, aby nie zmieniać)";
     $("#settings-modal").classList.remove("hidden");
   });
   $("#btn-close-settings").addEventListener("click", () => $("#settings-modal").classList.add("hidden"));
@@ -81,8 +92,14 @@ function bindEvents() {
     };
     const cid = $("#cfg-client-id").value.trim();
     const lfm = $("#cfg-lastfm-key").value.trim();
+    const llmKey = $("#cfg-llm-key").value.trim();
+    const llmUrl = $("#cfg-llm-base-url").value.trim();
+    const llmModel = $("#cfg-llm-model").value.trim();
     if (cid) payload.spotify_client_id = cid;
     if (lfm) payload.lastfm_api_key = lfm;
+    if (llmKey) payload.llm_api_key = llmKey;
+    if (llmUrl) payload.llm_base_url = llmUrl;
+    if (llmModel) payload.llm_model = llmModel;
 
     try {
       await api("/api/config", { method: "POST", body: JSON.stringify(payload) });
@@ -104,8 +121,8 @@ function bindEvents() {
   });
 
   $("#analyze-mode").addEventListener("change", () => {
-    const isAuto = $("#analyze-mode").value === "auto";
-    $("#num-clusters-wrap").classList.toggle("hidden", !isAuto);
+    const mode = $("#analyze-mode").value;
+    $("#num-clusters-wrap").classList.toggle("hidden", mode !== "auto" && mode !== "ai_vibes");
   });
 
   $("#exclude-keywords")?.addEventListener("input", () => renderExcludeSuggestions());
@@ -118,20 +135,60 @@ function bindEvents() {
     $("#duplicates-list").classList.toggle("hidden");
   });
 
- $("#btn-discover-more")?.addEventListener("click", () =>
-  runDiscover(state.lastDiscoverSeedArtists, true)
-);
+  $("#btn-discover")?.addEventListener("click", () => runDiscover(null));
+  $("#btn-discover-more")?.addEventListener("click", () =>
+    runDiscover(state.lastDiscoverSeedArtists, true)
+  );
+  $("#btn-toggle-moodmap")?.addEventListener("click", () => {
+    const body = $("#mood-map-body");
+    body.classList.toggle("hidden");
+    $("#btn-toggle-moodmap").textContent = body.classList.contains("hidden") ? "Pokaż" : "Ukryj";
+    renderMoodMap();
+  });
+  $("#btn-clear-feedback")?.addEventListener("click", clearFeedback);
   $("#btn-create-discovery-playlist").addEventListener("click", createDiscoveryPlaylist);
   $("#btn-close-player").addEventListener("click", () => {
     $("#audio-el").pause();
     $("#mini-player").classList.add("hidden");
   });
+  $("#btn-generate-names")?.addEventListener("click", () => generateClusterNames(state.clusters));
+}
+
+async function handleExportifyUpload(ev) {
+  const fileList = Array.from(ev.target.files || []);
+  if (fileList.length === 0) return;
+
+  const statusEl = $("#exportify-status");
+  if (statusEl) {
+    statusEl.classList.remove("hidden");
+    statusEl.textContent = "⏳ Wczytuję pliki z Exportify...";
+  }
+
+  try {
+    const files = await Promise.all(
+      fileList.map(async (f) => ({ filename: f.name, content: await f.text() }))
+    );
+    const res = await api("/api/import/exportify", {
+      method: "POST",
+      body: JSON.stringify({ files }),
+    });
+    const msg = `✅ Wczytano ${res.imported} utworów z Exportify (${res.with_genres} z gatunkami, ${res.with_mood} z nastrojem, ${res.with_bpm} z BPM${res.with_audio ? `, ${res.with_audio} z pełnymi danymi audio` : ""}). Dziury bez gatunków (${res.missing_genres}) uzupełni nasz system przy Analizie.`;
+    if (statusEl) statusEl.textContent = msg;
+    toast(`Zaimportowano ${res.imported} utworów z Exportify!`);
+    await refreshAvailableTags();
+  } catch (e) {
+    if (statusEl) statusEl.textContent = `❌ ${e.message}`;
+    toast(e.message, true);
+  } finally {
+    ev.target.value = "";
+  }
 }
 
 async function refreshStatus() {
   const status = await api("/api/status");
   state.status = status;
   state.exclusionPresets = status.exclusion_presets || [];
+  setFeedbackCount(status.feedback_count || 0);
   $("#redirect-uri-text").textContent = status.config.redirect_uri;
 
   const connected = status.auth.connected;
@@ -422,6 +479,12 @@ function pollJob(jobId) {
         applyClusterResult(job.result);
         await loadPlaylists();
         toast("Analiza zakończona!");
+        const ms = job.result?.mood_stats;
+        if (ms?.error) {
+          toast(`Ocena nastroju: ${ms.error}`, true);
+        } else if (ms && ms.requested > 0) {
+          toast(`Oceniono nastrój ${ms.labeled} utworów${ms.unknown ? ` (${ms.unknown} nieznanych modelowi)` : ""}.`);
+        }
       }
     } catch (e) {
       clearInterval(state.pollTimer);
@@ -453,7 +516,74 @@ async function instantRecluster() {
   }
 }
 
+function _clusterToNamePayload(c) {
+  const tracks = c.tracks || [];
+  const vals = tracks.map((t) => t.valence).filter((v) => v !== null && v !== undefined);
+  const ens = tracks.map((t) => t.energy).filter((e) => e !== null && e !== undefined);
+  const avg = (arr) => (arr.length ? Number((arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2)) : null);
+
+  return {
+    cluster_id: c.cluster_id,
+    title: c.title || "",
+    description: c.description || "",
+    track_count: tracks.length,
+    top_tags: c.top_tags || [],
+    sample_artists: c.sample_artists || [],
+    sample_tracks: tracks.slice(0, 6).map((t) => `${t.name} — ${t.primary_artist}`),
+    bpm_avg: c.bpm_avg || null,
+    year_range: c.year_min ? `${c.year_min}–${c.year_max || c.year_min}` : "",
+    avg_valence: avg(vals),
+    avg_energy: avg(ens),
+    popularity_avg: c.popularity_avg ?? null,
+    danceability_avg: c.danceability_avg ?? null,
+    acousticness_avg: c.acousticness_avg ?? null,
+  };
+}
+
+async function generateClusterNames(targetClusters) {
+  if (!targetClusters || targetClusters.length === 0) return;
+  const btnAll = $("#btn-generate-names");
+  const origText = btnAll?.textContent;
+  if (btnAll) {
+    btnAll.disabled = true;
+    btnAll.textContent = "⏳ Wymyślam nazwy...";
+  }
+
+  try {
+    const avoid_names = state.clusters.map((c) => c.title).filter(Boolean);
+    const res = await api("/api/clusters/name", {
+      method: "POST",
+      body: JSON.stringify({
+        clusters: targetClusters.map(_clusterToNamePayload),
+        avoid_names,
+      }),
+    });
+    const names = res.names || {};
+    let updated = 0;
+    for (const c of state.clusters) {
+      if (names[c.cluster_id]) {
+        c.title = names[c.cluster_id];
+        updated += 1;
+      }
+    }
+    renderClusters();
+    toast(
+      res.used_llm
+        ? `Wymyślono ${updated} nowych nazw w Twoim stylu!`
+        : "Brak klucza OpenRouter/Anthropic w Ustawieniach — zostawiono domyślne nazwy."
+    );
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (btnAll) {
+      btnAll.disabled = false;
+      btnAll.textContent = origText;
+    }
+  }
+}
+
 function applyClusterResult(result) {
+  if (result.ai_note) toast(result.ai_note, true);
   state.clusters = result.clusters || [];
   state.duplicates = result.duplicates || null;
   state.checkedClusters = new Set(state.clusters.map((c) => c.cluster_id));
@@ -525,6 +655,7 @@ function renderClusters() {
       <div class="cluster-top">
         <input type="checkbox" class="cluster-check" ${checked} />
         <input type="text" class="cluster-title-input" value="${escapeHtml(c.title)}" />
+        <button class="btn btn-ghost btn-sm btn-roll-name" title="Wylosuj inną nazwę dla tej playlisty">🎲</button>
         <span class="pill">${c.tracks.length} utw.${durText ? ` • ${durText}` : ""}</span>
       </div>
       <div class="muted">${escapeHtml(c.description || "")}</div>
@@ -548,6 +679,7 @@ function renderClusters() {
     card.querySelector(".cluster-title-input").addEventListener("input", (ev) => {
       c.title = ev.target.value;
     });
+    card.querySelector(".btn-roll-name")?.addEventListener("click", () => generateClusterNames([c]));
 
     const tracksBox = card.querySelector(".cluster-tracks");
     card.querySelector(".btn-toggle-tracks").addEventListener("click", () => {
@@ -560,7 +692,7 @@ function renderClusters() {
 
     card.querySelector(".btn-cluster-discover").addEventListener("click", () => {
       document.querySelector('[data-tab="discover"]').click();
-      runDiscover(c.sample_artists || []);
+      runDiscover(c.sample_artists || [], false, c.tracks.slice(0, 300).map((t) => t.id));
     });
 
     card.querySelector(".btn-export-csv").addEventListener("click", () => {
@@ -573,6 +705,7 @@ function renderClusters() {
 
     grid.appendChild(card);
   }
+  renderMoodMap();
 }
 
 function renderClusterTracks(cluster, container) {
@@ -585,7 +718,7 @@ function renderClusterTracks(cluster, container) {
       <img src="${t.image_url || ""}" alt="" />
       <div class="track-info">
         <div class="track-name">${escapeHtml(t.name)}</div>
-        <div class="track-artist">${escapeHtml(t.primary_artist)}${t.release_year ? ` • ${t.release_year}` : ""}${t.bpm ? ` • ${t.bpm} BPM` : ""}</div>
+        <div class="track-artist">${moodBadgeHtml(t)}${escapeHtml(t.primary_artist)}${t.release_year ? ` • ${t.release_year}` : ""}${t.bpm ? ` • ${t.bpm} BPM` : ""}</div>
       </div>
       <button class="btn btn-ghost btn-sm btn-preview" title="Odsłuchaj 30s">▶</button>
       <select class="move-select" title="Przenieś do innej grupy">
@@ -595,10 +728,12 @@ function renderClusterTracks(cluster, container) {
           .map((other) => `<option value="${other.cluster_id}">${escapeHtml(other.title.slice(0, 28))}</option>`)
           .join("")}
       </select>
+      ${cluster.bucket_key ? `<button class="btn btn-ghost btn-sm btn-ban" title="Nie pasuje do tej grupy — zapamiętaj i nie wstawiaj tu ponownie">🚫</button>` : ""}
       <button class="btn btn-ghost btn-sm btn-remove" title="Usuń z grupy">✕</button>
     `;
 
     row.querySelector(".btn-preview").addEventListener("click", () => playPreview(t));
+    row.querySelector(".btn-ban")?.addEventListener("click", () => banTrack(cluster, t));
     row.querySelector(".move-select").addEventListener("change", (ev) => {
       const targetId = ev.target.value;
       if (!targetId) return;
@@ -658,12 +793,13 @@ async function saveClustersToSpotify(clusters) {
   }
 }
 
-async function runDiscover(seedArtists = null, append = false) {
+async function runDiscover(seedArtists = null, append = false, seedTrackIds = null) {
   const source = $("#discover-source").value;
   const playlistIds = source === "selected" ? Array.from(state.selectedPlaylistIds) : [];
 
   if (!append) {
     state.lastDiscoverSeedArtists = seedArtists;
+    state.lastDiscoverSeedTrackIds = seedTrackIds || [];
     state.recommendations = [];
     $("#discover-grid").innerHTML = "";
     $("#discover-more-wrap")?.classList.add("hidden");
@@ -690,6 +826,7 @@ async function runDiscover(seedArtists = null, append = false) {
       body: JSON.stringify({
         playlist_ids: playlistIds,
         seed_artists: seedArtists || [],
+        seed_track_ids: state.lastDiscoverSeedTrackIds || [],
         limit: 24,
         exclude_items,
         ...getExclusionPayload(),
@@ -745,7 +882,7 @@ function renderRecommendations() {
       <img src="${r.image_url || ""}" alt="" />
       <div class="discover-body">
         <div class="track-name">${escapeHtml(r.name)}</div>
-        <div class="track-artist">${escapeHtml(r.primary_artist)}</div>
+        <div class="track-artist">${recMoodBadgeHtml(r)}${escapeHtml(r.primary_artist)}</div>
         <div class="muted" style="font-size:0.76rem;">${escapeHtml(r.seed_reason || "")}</div>
         <div class="discover-actions">
           <button class="btn btn-secondary btn-sm btn-rec-preview" ${!r.preview_url ? "disabled" : ""}>▶ 30s</button>
@@ -822,6 +959,223 @@ async function playPreview(track) {
   audio.src = url;
   $("#mini-player").classList.remove("hidden");
   audio.play().catch(() => {});
+}
+
+// --- Nastrój utworu: emoji + podpowiedź „dlaczego tu?" ------------------------------------------
+
+function moodEmoji(valence) {
+  if (valence === null || valence === undefined) return "";
+  if (valence < 0.35) return "😢";
+  if (valence < 0.5) return "😕";
+  if (valence < 0.65) return "😐";
+  return "😊";
+}
+
+function moodTitle(t) {
+  const hasV = t.valence !== null && t.valence !== undefined;
+  const hasE = t.energy !== null && t.energy !== undefined;
+  if (!hasV && !hasE) return "";
+  const parts = [];
+  if (hasV) parts.push(`nastrój: ${t.valence.toFixed(2)} (0 = smutny, 1 = radosny)`);
+  if (hasE) parts.push(`energia: ${t.energy.toFixed(2)}`);
+  parts.push(
+    {
+      llm: "ocena modelu (temat i ton utworu)",
+      audio: "dane audio ze Spotify (Exportify)",
+      "llm+audio": "ocena modelu + dane audio ze Spotify",
+    }[t.mood_source] || "szacunek z tagów, tytułu i tempa"
+  );
+  if ((t.mood_tags || []).length) parts.push(t.mood_tags.map((x) => `#${x}`).join(" "));
+  return parts.join(" · ");
+}
+
+function moodBadgeHtml(t) {
+  const title = moodTitle(t);
+  if (!title) return "";
+  const icon = moodEmoji(t.valence) || "🎚️";
+  return `<span class="track-mood" title="${escapeHtml(title)}">${icon}</span>`;
+}
+
+function recMoodBadgeHtml(r) {
+  if (!r.mood) return "";
+  return moodBadgeHtml({ ...r.mood, mood_source: r.mood.source, mood_tags: [] });
+}
+
+// --- Ręczne poprawki „ten utwór nie pasuje tutaj" -------------------------------------------------
+
+function setFeedbackCount(n) {
+  const count = $("#feedback-count");
+  if (count) count.textContent = n;
+  $("#feedback-box")?.classList.toggle("hidden", !n);
+}
+
+async function banTrack(cluster, track) {
+  try {
+    const res = await api("/api/feedback/ban", {
+      method: "POST",
+      body: JSON.stringify({ track_id: track.id, bucket_key: cluster.bucket_key }),
+    });
+    cluster.tracks = cluster.tracks.filter((x) => x.id !== track.id);
+    setFeedbackCount(res.feedback_count);
+    renderClusters();
+    toast(`Zapamiętano: „${track.name}” nie pasuje do „${cluster.title}”. Przy kolejnym przeliczeniu trafi gdzie indziej.`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function clearFeedback() {
+  if (!window.confirm("Wyczyścić wszystkie zapamiętane poprawki ręczne?")) return;
+  try {
+    await api("/api/feedback/clear", { method: "POST" });
+    setFeedbackCount(0);
+    toast("Wyczyszczono zapamiętane poprawki. Kliknij „Przelicz układ natychmiast”, żeby je zastosować.");
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+// --- Mapa nastrojów: smutny ↔ pogodny (oś X) i spokojny ↔ intensywny (oś Y) ------------------------
+
+function clusterColor(index, total) {
+  return `hsl(${Math.round((index * 360) / Math.max(total, 1))}, 70%, 60%)`;
+}
+
+// Rozsunięcie punktów o tym samym wyniku. Oceny modelu i heurystyk są zaokrąglone (np. co 0,05–0,1),
+// przez co punkty ustawiałyby się w siatkę — dlatego rozmywamy je tym mocniej, im mniej dokładne jest
+// źródło oceny. Dane audio ze Spotify są ciągłe i prawie nie wymagają rozsunięcia.
+const JITTER_BY_SOURCE = { audio: 0.006, "llm+audio": 0.03, llm: 0.07, heuristic: 0.07 };
+function jitter(id, axis, source) {
+  let h = axis === "x" ? 0x811c9dc5 : 0x9e3779b9;
+  const str = `${axis}:${id}`;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
+  h = Math.imul(h ^ (h >>> 12), 0x297a2d39);
+  h ^= h >>> 15;
+  const u1 = (h >>> 0) / 0xffffffff;
+  const u2 = (Math.imul(h, 0x9e3779b1) >>> 0) / 0xffffffff;
+  const amp = JITTER_BY_SOURCE[source] ?? 0.07;
+  return (u1 + u2 - 1) * amp; // rozkład trójkątny: gęściej przy środku, bez ostrych krawędzi
+}
+
+function renderMoodMap() {
+  const panel = $("#mood-map-panel");
+  if (!panel) return;
+  const all = state.clusters.flatMap((c, ci) => c.tracks.map((t) => ({ t, c, ci })));
+  panel.classList.toggle("hidden", all.length === 0);
+  if (all.length === 0) return;
+
+  const rated = all.filter(({ t }) => t.valence != null && t.energy != null);
+  let note = `${rated.length} z ${all.length} utworów ma ocenę nastroju i energii. Kliknij playlistę w legendzie, żeby ją podświetlić.`;
+  if (rated.length < all.length * 0.3) {
+    note += " Dodaj klucz API modelu językowego w Ustawieniach, żeby ocenić resztę.";
+  }
+  $("#mood-map-note").textContent = note;
+
+  const body = $("#mood-map-body");
+  if (body.classList.contains("hidden")) return;
+
+  const activeCi = state.activeMoodCluster ?? null;
+  const W = 680, H = 410, PAD = 44;
+  const iw = W - 2 * PAD, ih = H - 2 * PAD;
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  const px = (v) => PAD + clamp01(v) * iw;
+  const py = (e) => H - PAD - clamp01(e) * ih;
+
+  // Zawsze rysujemy wybraną playlistę na końcu (na wierzchu)
+  const sortedRated = activeCi === null
+    ? rated
+    : [
+        ...rated.filter((item) => item.ci !== activeCi),
+        ...rated.filter((item) => item.ci === activeCi),
+      ];
+
+  const dots = sortedRated
+    .map(({ t, c, ci }) => {
+      const isActive = activeCi === null || activeCi === ci;
+      const r = activeCi === null ? 2.8 : (isActive ? 3.6 : 1.8);
+      const op = activeCi === null ? 0.55 : (isActive ? 0.9 : 0.06);
+      const cx = px(t.valence + jitter(t.id, "x", t.mood_source)).toFixed(1);
+      const cy = py(t.energy + jitter(t.id, "y", t.mood_source)).toFixed(1);
+      const tip = `${t.name} — ${t.primary_artist} (${c.title})`;
+      return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${clusterColor(ci, state.clusters.length)}" fill-opacity="${op}"><title>${escapeHtml(tip)}</title></circle>`;
+    })
+    .join("");
+
+  // Środki ciężkości (średni nastrój i energia) dla każdej playlisty
+  const centroids = state.clusters
+    .map((c, ci) => {
+      const items = rated.filter((item) => item.ci === ci);
+      if (!items.length) return "";
+      const avgV = items.reduce((s, x) => s + x.t.valence, 0) / items.length;
+      const avgE = items.reduce((s, x) => s + x.t.energy, 0) / items.length;
+      const cx = px(avgV).toFixed(1);
+      const cy = py(avgE).toFixed(1);
+      const op = activeCi === null || activeCi === ci ? 1 : 0.25;
+      const r = activeCi === ci ? 7.5 : 5.5;
+      const color = clusterColor(ci, state.clusters.length);
+      return `<g class="mood-centroid" data-ci="${ci}" style="cursor:pointer;opacity:${op}">
+        <circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}" stroke="#ffffff" stroke-opacity="0.9" stroke-width="1.6">
+          <title>${escapeHtml(c.title)} (${items.length} utw. · kliknij, aby podświetlić)</title>
+        </circle>
+      </g>`;
+    })
+    .join("");
+
+  const label = (x, y, text, anchor = "start") =>
+    `<text x="${x}" y="${y}" text-anchor="${anchor}" fill="#a7a7a7" font-size="11">${text}</text>`;
+  const cornerBadge = (x, y, w, text, anchor) => {
+    const rx = anchor === "end" ? x - w : x;
+    return `<g pointer-events="none">
+      <rect x="${rx}" y="${y - 11}" width="${w}" height="16" rx="4" fill="rgba(18,18,18,0.82)" />
+      <text x="${anchor === "end" ? x - 6 : x + 6}" y="${y}" text-anchor="${anchor}" fill="#cfcfcf" font-size="10">${text}</text>
+    </g>`;
+  };
+
+  $("#mood-map").innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Mapa nastrojów utworów">
+      <rect x="${PAD}" y="${PAD}" width="${iw}" height="${ih}" fill="#141414" stroke="#303030" />
+      <line x1="${px(0.5)}" y1="${PAD}" x2="${px(0.5)}" y2="${H - PAD}" stroke="#303030" stroke-dasharray="4 4" />
+      <line x1="${PAD}" y1="${py(0.5)}" x2="${W - PAD}" y2="${py(0.5)}" stroke="#303030" stroke-dasharray="4 4" />
+      ${dots}
+      ${centroids}
+      ${cornerBadge(PAD + 6, PAD + 16, 112, "smutne i intensywne", "start")}
+      ${cornerBadge(W - PAD - 6, PAD + 16, 114, "radosne i intensywne", "end")}
+      ${cornerBadge(PAD + 6, H - PAD - 8, 108, "smutne i spokojne", "start")}
+      ${cornerBadge(W - PAD - 6, H - PAD - 8, 110, "radosne i spokojne", "end")}
+      ${label(PAD, H - 18, "😢 smutny")}
+      ${label(W - PAD, H - 18, "pogodny 😊", "end")}
+      ${label(W / 2, H - 18, "nastrój", "middle")}
+      ${label(PAD, PAD - 14, "⚡ energia ↑")}
+    </svg>
+  `;
+
+  const counts = new Map();
+  for (const { ci } of rated) counts.set(ci, (counts.get(ci) || 0) + 1);
+  $("#mood-map-legend").innerHTML = state.clusters
+    .map((c, ci) =>
+      counts.get(ci)
+        ? `<button type="button" class="legend-item ${activeCi === ci ? "active" : ""}" data-ci="${ci}">
+            <span class="legend-dot" style="background:${clusterColor(ci, state.clusters.length)}"></span>
+            ${escapeHtml(c.title)} (${counts.get(ci)})
+          </button>`
+        : ""
+    )
+    .join("");
+
+  const toggleCi = (ci) => {
+    state.activeMoodCluster = state.activeMoodCluster === ci ? null : ci;
+    renderMoodMap();
+  };
+  document.querySelectorAll("#mood-map .mood-centroid").forEach((el) => {
+    el.addEventListener("click", () => toggleCi(Number(el.dataset.ci)));
+  });
+  document.querySelectorAll("#mood-map-legend .legend-item").forEach((el) => {
+    el.addEventListener("click", () => toggleCi(Number(el.dataset.ci)));
+  });
 }
 
 function escapeHtml(str) {

@@ -86,6 +86,20 @@
             </div>
           </div>
 
+      <div class="exportify-box">
+            <div class="exportify-row">
+              <div>
+                <strong>📄 Masz pliki CSV z Exportify? Wrzuć je tutaj (opcjonalnie)</strong>
+                <div class="muted">Dają dokładne gatunki, BPM, Energy i Valence ze Spotify — nasz system uzupełni tylko brakujące dziury.</div>
+              </div>
+              <label class="btn btn-secondary btn-sm" style="cursor: pointer;">
+                📂 Wgraj CSV z Exportify
+                <input id="exportify-files" type="file" accept=".csv" multiple class="hidden" />
+              </label>
+            </div>
+            <div id="exportify-status" class="muted hidden" style="margin-top: 8px;"></div>
+          </div>
+
           <div id="playlists-grid" class="playlists-grid"></div>
 
           <div class="exclude-box">
@@ -111,7 +125,8 @@
               <label class="select-group">
                 <span>Tryb grupowania:</span>
                 <select id="analyze-mode">
-                  <option value="vibes" selected>🎭 Nastroje & Energia (Mood + Tempo)</option>
+                  <option value="ai_vibes" selected>✨ AI Moods (otwarte grupy + nazwy z OpenRouter)</option>
+                  <option value="vibes">🎭 Nastroje & Energia (offline koszyki)</option>
                   <option value="moods">🏷️ Gatunki (Klasyczne koszyki)</option>
                   <option value="auto">🤖 Auto-Klastry (TF-IDF)</option>
                 </select>
@@ -201,7 +216,11 @@
             </div>
 
             <div class="summary-actions">
-              <button id="btn-instant-recluster" class="btn btn-secondary btn-sm">⚡ Przelicz układ natychmiast</button>
+              <span id="feedback-box" class="feedback-box muted hidden">
+                🧠 Zapamiętane poprawki: <strong id="feedback-count">0</strong>
+                <button id="btn-clear-feedback" class="btn btn-ghost btn-sm">Wyczyść</button>
+              </span>
+              <button id="btn-instant-recluster" class="btn btn-secondary btn-sm">⚡ Przelicz układ natychmiast</button><button id="btn-generate-names" class="btn btn-secondary btn-sm" title="Wymyśla nazwy w stylu Twoich obecnych playlist (przez OpenRouter albo offline)">✨ Wymyśl nazwy</button>
               <label class="checkbox-inline">
                 <input id="opt-public-playlists" type="checkbox" />
                 <span>Playlisty publiczne</span>
@@ -218,6 +237,18 @@
               <button id="btn-toggle-dups" class="btn btn-ghost btn-sm">Pokaż listę</button>
             </div>
             <div id="duplicates-list" class="duplicates-list hidden"></div>
+          </div>
+
+          <div id="mood-map-panel" class="card hidden">
+            <div class="card-header">
+              <h3>🗺️ Mapa nastrojów</h3>
+              <button id="btn-toggle-moodmap" class="btn btn-ghost btn-sm">Pokaż</button>
+            </div>
+            <p id="mood-map-note" class="muted"></p>
+            <div id="mood-map-body" class="hidden">
+              <div id="mood-map" class="mood-map"></div>
+              <div id="mood-map-legend" class="mood-map-legend"></div>
+            </div>
           </div>
 
           <div id="clusters-grid" class="clusters-grid"></div>
@@ -294,6 +325,18 @@
         <label class="field">
           <span>Opcjonalnie: Last.fm API Key <small class="muted">(opcjonalny, jeśli masz starszy klucz)</small></span>
           <input id="cfg-lastfm-key" type="text" placeholder="Opcjonalny klucz API" />
+        </label>
+        <label class="field">
+          <span>Opcjonalnie: ocena nastroju utworów — klucz API <small class="muted">(OpenRouter lub inny dostawca zgodny z OpenAI; wysyła tytuł, artystę, album, rok i gatunki do dostawcy, wynik zapisuje się w cache)</small></span>
+          <input id="cfg-llm-key" type="password" autocomplete="off" placeholder="sk-or-... (zostaw puste, aby nie zmieniać)" />
+        </label>
+        <label class="field">
+          <span>Adres API <small class="muted">(OpenRouter: https://openrouter.ai/api/v1)</small></span>
+          <input id="cfg-llm-base-url" type="text" placeholder="https://openrouter.ai/api/v1" />
+        </label>
+        <label class="field">
+          <span>Model <small class="muted">(tańszy model gorzej zna mniej popularne utwory)</small></span>
+          <input id="cfg-llm-model" type="text" placeholder="openai/gpt-4o-mini" />
         </label>
       </div>
       <div class="modal-footer">

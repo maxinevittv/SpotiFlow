@@ -8,6 +8,8 @@ from collections import Counter
 from typing import Callable
 
 import httpx
+import csv
+import io
 
 from app import db
 from app.config import load_config
@@ -35,6 +37,114 @@ def clean_track_title(title: str) -> str:
             cleaned = left
     return cleaned.strip() or title.strip()
 
+def _parse_float(val: object, lo: float | None = None, hi: float | None = None) -> float | None:
+    try:
+        s = str(val or "").strip()
+        if not s:
+            return None
+        num = float(s)
+        if lo is not None and num < lo:
+            num = lo
+        if hi is not None and num > hi:
+            num = hi
+        return num
+    except ValueError:
+        return None
+
+
+def _parse_int(val: object, lo: int | None = None, hi: int | None = None) -> int | None:
+    num = _parse_float(val, None if lo is None else float(lo), None if hi is None else float(hi))
+    return None if num is None else int(round(num))
+
+
+def _parse_bool(val: object) -> bool | None:
+    s = str(val or "").strip().lower()
+    if s in ("true", "1", "yes", "tak"):
+        return True
+    if s in ("false", "0", "no", "nie"):
+        return False
+    return None
+
+
+def _parse_release_year(rel_date: str) -> int | None:
+    s = (rel_date or "").strip()
+    if len(s) >= 4 and s[:4].isdigit():
+        return int(s[:4])
+    m = re.search(r"\b(19\d{2}|20\d{2})\b", s)
+    if m:
+        return int(m.group(1))
+    m2 = re.search(r"-(\d{2})$", s)
+    if m2:
+        yy = int(m2.group(1))
+        return (2000 + yy) if yy <= 29 else (1900 + yy)
+    return None
+
+
+def parse_exportify_csv(content: str) -> list[dict]:
+    """Parsuje CSV z Exportify (automatycznie wykrywa ',' lub ';', obsługuje BOM i sklejone pliki)."""
+    cleaned_text = (content or "").lstrip("\ufeff")
+    first_line = next((ln for ln in cleaned_text.splitlines() if ln.strip()), "")
+    if first_line.count(";") > first_line.count(","):
+        delimiter = ";"
+    elif first_line.count("\t") > first_line.count(","):
+        delimiter = "\t"
+    else:
+        delimiter = ","
+
+    reader = csv.DictReader(io.StringIO(cleaned_text), delimiter=delimiter)
+    rows: list[dict] = []
+
+    for raw in reader:
+        uri = (raw.get("Track URI") or raw.get("\ufeffTrack URI") or "").strip()
+        if not uri.startswith("spotify:track:"):
+            continue
+        track_id = uri.split(":")[-1].strip()
+        if not track_id:
+            continue
+
+        artists_raw = (raw.get("Artist Name(s)") or "").strip()
+        artists = [a.strip() for a in artists_raw.split(";") if a.strip()] or ["Unknown Artist"]
+
+        release_year = _parse_release_year(raw.get("Release Date") or "")
+
+        dur_raw = (raw.get("Duration (ms)") or "").strip()
+        duration_ms = _parse_int(dur_raw, 0)
+
+        genres_raw = (raw.get("Genres") or "").strip()
+        tags = list(dict.fromkeys(g.strip().lower() for g in genres_raw.split(",") if g.strip()))
+
+        bpm = _parse_float(raw.get("Tempo"))
+        if bpm is not None and bpm <= 0:
+            bpm = None
+
+        rows.append({
+            "id": track_id,
+            "uri": uri,
+            "name": (raw.get("Track Name") or "Unknown Track").strip(),
+            "artists": artists,
+            "primary_artist": artists[0],
+            "album_name": (raw.get("Album Name") or "").strip(),
+            "release_year": release_year,
+            "duration_ms": duration_ms,
+            "isrc": (raw.get("ISRC") or "").strip() or None,
+            "tags": tags,
+            "bpm": bpm,
+            "valence": _parse_float(raw.get("Valence"), 0.0, 1.0),
+            "energy": _parse_float(raw.get("Energy"), 0.0, 1.0),
+            "danceability": _parse_float(raw.get("Danceability"), 0.0, 1.0),
+            "acousticness": _parse_float(raw.get("Acousticness"), 0.0, 1.0),
+            "instrumentalness": _parse_float(raw.get("Instrumentalness"), 0.0, 1.0),
+            "speechiness": _parse_float(raw.get("Speechiness"), 0.0, 1.0),
+            "liveness": _parse_float(raw.get("Liveness"), 0.0, 1.0),
+            "loudness": _parse_float(raw.get("Loudness"), -60.0, 5.0),
+            "key": _parse_int(raw.get("Key"), 0, 11),
+            "mode": _parse_int(raw.get("Mode"), 0, 1),
+            "time_signature": _parse_int(raw.get("Time Signature"), 1, 7),
+            "popularity": _parse_int(raw.get("Popularity"), 0, 100),
+            "explicit": _parse_bool(raw.get("Explicit")),
+            "label": (raw.get("Record Label") or "").strip(),
+        })
+    return rows
 
 async def _deezer_get(client: httpx.AsyncClient, path: str, params: dict | None = None) -> dict:
     for attempt in range(4):
@@ -55,6 +165,26 @@ async def _deezer_get(client: httpx.AsyncClient, path: str, params: dict | None 
         except httpx.HTTPError:
             await asyncio.sleep(0.5 * (attempt + 1))
     return {}
+
+
+_ALBUM_GENRE_CACHE: dict[str, str | None] = {}
+
+
+async def _deezer_album_genre(client: httpx.AsyncClient, album_id: str) -> str | None:
+    """Gatunek albumu z Deezera (pierwszy konkretny, bez „World"/„Music"); wyniki cache'owane w pamięci."""
+    if album_id in _ALBUM_GENRE_CACHE:
+        return _ALBUM_GENRE_CACHE[album_id]
+    res = await _deezer_get(client, f"/album/{album_id}")
+    if not res:  # błąd/limit zapytań — nie zapamiętujemy pustego wyniku
+        return None
+    genre: str | None = None
+    for g in (res.get("genres") or {}).get("data") or []:
+        name = (g.get("name") or "").strip()
+        if name and name.lower() not in _AMBIGUOUS_GENRES:
+            genre = name
+            break
+    _ALBUM_GENRE_CACHE[album_id] = genre
+    return genre
 
 
 async def _itunes_track_genre(
@@ -240,6 +370,9 @@ async def _enrich_single_track(
             best = items[0]
             deezer_id = str(best.get("id") or "")
             preview_url = best.get("preview") or None
+            album_id = (best.get("album") or {}).get("id")
+            if album_id:
+                deezer_genre = await _deezer_album_genre(client, str(album_id))
             if fetch_bpm and deezer_id:
                 detail = await _deezer_get(client, f"/track/{deezer_id}")
                 raw_bpm = detail.get("bpm")
@@ -318,8 +451,17 @@ async def enrich_playlist_tracks(
             seen_artists.add(a)
             unique_artists.append(a)
 
-    uncached_artists = [a for a in unique_artists if _needs_artist_enrichment(a, force_refresh=force_refresh)]
-
+    artists_needing_genres = {
+        (t.get("primary_artist") or "").strip()
+        for t in tracks
+        if (t.get("primary_artist") or "").strip()
+        and (force_refresh or (not t.get("track_tags") and not t.get("artist_genres")))
+    }
+    uncached_artists = [
+        a for a in unique_artists
+        if (force_refresh or a in artists_needing_genres)
+        and _needs_artist_enrichment(a, force_refresh=force_refresh)
+    ]
     if progress_cb:
         progress_cb("artists", 0, len(uncached_artists))
 

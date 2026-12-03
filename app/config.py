@@ -25,6 +25,8 @@ DB_PATH = DATA_DIR / "cache.db"
 load_dotenv(BASE_DIR / ".env")
 
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
+DEFAULT_LLM_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_LLM_MODEL = "z-ai/glm-5.3-flash"
 SPOTIFY_SCOPES = (
     "playlist-read-private "
     "playlist-read-collaborative "
@@ -41,6 +43,9 @@ class AppConfig:
     spotify_client_secret: str = ""
     redirect_uri: str = DEFAULT_REDIRECT_URI
     lastfm_api_key: str = ""
+    llm_api_key: str = ""
+    llm_base_url: str = DEFAULT_LLM_BASE_URL
+    llm_model: str = DEFAULT_LLM_MODEL
     port: int = 8888
 
     def to_public_dict(self) -> dict:
@@ -50,6 +55,9 @@ class AppConfig:
             "has_spotify_client_secret": bool(self.spotify_client_secret.strip()),
             "redirect_uri": self.redirect_uri,
             "has_lastfm_api_key": bool(self.lastfm_api_key.strip()),
+            "has_llm_api_key": bool(self.llm_api_key.strip()),
+            "llm_base_url": self.llm_base_url,
+            "llm_model": self.llm_model,
             "port": self.port,
         }
 
@@ -88,6 +96,19 @@ def load_config() -> AppConfig:
             file_data.get("lastfm_api_key")
             or os.getenv("LASTFM_API_KEY", "")
         ).strip(),
+        llm_api_key=(
+            file_data.get("llm_api_key")
+            or os.getenv("LLM_API_KEY", "")
+            or os.getenv("OPENROUTER_API_KEY", "")
+        ).strip(),
+        llm_base_url=(
+            file_data.get("llm_base_url")
+            or os.getenv("LLM_BASE_URL", DEFAULT_LLM_BASE_URL)
+        ).strip(),
+        llm_model=(
+            file_data.get("llm_model")
+            or os.getenv("LLM_MODEL", DEFAULT_LLM_MODEL)
+        ).strip(),
         port=int(file_data.get("port") or os.getenv("PORT", "8888")),
     )
 
@@ -95,7 +116,10 @@ def load_config() -> AppConfig:
 def save_config(updates: dict) -> AppConfig:
     current = load_config()
     data = asdict(current)
-    for key in ("spotify_client_id", "spotify_client_secret", "redirect_uri", "lastfm_api_key"):
+    for key in (
+        "spotify_client_id", "spotify_client_secret", "redirect_uri", "lastfm_api_key",
+        "llm_api_key", "llm_base_url", "llm_model",
+    ):
         if key in updates and updates[key] is not None:
             data[key] = str(updates[key]).strip()
     if "port" in updates and updates["port"] is not None:

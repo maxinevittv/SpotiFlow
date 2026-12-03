@@ -12,6 +12,26 @@ from typing import Iterator
 from app.config import DB_PATH
 
 
+# Kolumny z Exportify (Spotify audio features + metadane), zapisywane w track_enrichment
+AUDIO_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("af_valence", "REAL"),
+    ("af_energy", "REAL"),
+    ("af_danceability", "REAL"),
+    ("af_acousticness", "REAL"),
+    ("af_instrumentalness", "REAL"),
+    ("af_speechiness", "REAL"),
+    ("af_liveness", "REAL"),
+    ("af_loudness", "REAL"),
+    ("af_key", "INTEGER"),
+    ("af_mode", "INTEGER"),
+    ("af_time_signature", "INTEGER"),
+    ("ex_popularity", "INTEGER"),
+    ("ex_explicit", "INTEGER"),
+    ("ex_label", "TEXT"),
+)
+_AUDIO_SELECT = ",\n                ".join(f"te.{c}" for c, _ in AUDIO_COLUMNS)
+
+
 def init_db(db_path: Path = DB_PATH) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
@@ -93,8 +113,50 @@ def init_db(db_path: Path = DB_PATH) -> None:
         )
         cols = {r[1] for r in conn.execute("PRAGMA table_info(artist_enrichment)").fetchall()}
         if "source" not in cols:
-            conn.execute("ALTER TABLE artist_enrichment ADD COLUMN source TEXT DEFAULT ''")    
-        
+            conn.execute("ALTER TABLE artist_enrichment ADD COLUMN source TEXT DEFAULT ''")
+
+        te_cols = {r[1] for r in conn.execute("PRAGMA table_info(track_enrichment)").fetchall()}
+        for col, ddl in (
+            ("mood_valence", "REAL"),
+            ("mood_energy", "REAL"),
+            ("mood_tags_json", "TEXT"),
+            ("mood_source", "TEXT"),
+        ):
+            if col not in te_cols:
+                conn.execute(f"ALTER TABLE track_enrichment ADD COLUMN {col} {ddl}")
+
+        # Pełne dane audio z Exportify (osobno od oceny modelu, żeby jedno nie nadpisywało drugiego)
+        te_cols = {r[1] for r in conn.execute("PRAGMA table_info(track_enrichment)").fetchall()}
+        for col, ddl in AUDIO_COLUMNS:
+            if col not in te_cols:
+                conn.execute(f"ALTER TABLE track_enrichment ADD COLUMN {col} {ddl}")
+        # Starsza wersja zapisywała valence/energy z CSV jako „ocenę nastroju" — przenosimy do kolumn audio
+        conn.execute(
+            """
+            UPDATE track_enrichment
+            SET af_valence = COALESCE(af_valence, mood_valence),
+                af_energy = COALESCE(af_energy, mood_energy),
+                mood_valence = NULL, mood_energy = NULL, mood_source = NULL
+            WHERE mood_source = 'exportify'
+            """
+        )
+
+        pl_cols = {r[1] for r in conn.execute("PRAGMA table_info(playlists)").fetchall()}
+        if "tracks_snapshot_id" not in pl_cols:
+            conn.execute("ALTER TABLE playlists ADD COLUMN tracks_snapshot_id TEXT")
+
+        # Ręczne poprawki „ten utwór nie pasuje do tej grupy" — pamiętane między analizami
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS track_feedback (
+                track_id TEXT NOT NULL,
+                bucket_key TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (track_id, bucket_key)
+            )
+            """
+        )
+
 
 
 @contextmanager
@@ -270,6 +332,30 @@ def replace_playlist_tracks(
                 for idx, t in enumerate(tracks)
             ],
         )
+        # zapamiętujemy, z jakiej wersji playlisty pochodzą te utwory (patrz playlist_needs_fetch)
+        conn.execute(
+            "UPDATE playlists SET tracks_snapshot_id = snapshot_id WHERE id = ?",
+            (playlist_id,),
+        )
+
+
+def playlist_needs_fetch(meta: dict, force_refresh: bool = False) -> bool:
+    """Czy utwory playlisty trzeba pobrać ze Spotify od nowa: brak cache, braki albo zmiana snapshotu.
+
+    Samo porównanie liczby utworów nie wyłapuje podmiany kilku kawałków, a snapshot_id zmienia się
+    przy każdej edycji playlisty. Dla starego cache (bez zapisanego snapshotu) decyduje tylko liczba.
+    """
+    if force_refresh:
+        return True
+    cached = int(meta.get("cached_count") or 0)
+    expected = int(meta.get("track_count") or 0)
+    if cached == 0:
+        return True
+    if expected > 0 and cached < expected * 0.9:
+        return True
+    current = meta.get("snapshot_id") or ""
+    fetched = meta.get("tracks_snapshot_id") or ""
+    return bool(current and fetched and current != fetched)
 
 
 def get_tracks_for_playlists(
@@ -294,6 +380,11 @@ def get_tracks_for_playlists(
                 te.deezer_genre,
                 te.tags_json AS track_tags_json,
                 te.enriched_at AS track_enriched_at,
+                te.mood_valence,
+                te.mood_energy,
+                te.mood_tags_json,
+                te.mood_source,
+                {_AUDIO_SELECT},
                 ae.tags_json AS artist_tags_json,
                 ae.genres_json AS artist_genres_json,
                 ae.deezer_artist_id
@@ -313,10 +404,84 @@ def get_tracks_for_playlists(
         item = dict(r)
         item["artists"] = json.loads(item.pop("artists_json") or "[]")
         item["track_tags"] = json.loads(item.pop("track_tags_json") or "[]")
+        item["mood_tags"] = json.loads(item.pop("mood_tags_json") or "[]")
         item["artist_tags"] = json.loads(item.pop("artist_tags_json") or "[]")
         item["artist_genres"] = json.loads(item.pop("artist_genres_json") or "[]")
         results.append(item)
     return results
+
+
+def get_tracks_by_ids(track_ids: list[str], db_path: Path = DB_PATH) -> list[dict]:
+    """Utwory (z danymi wzbogacającymi) po identyfikatorach — bez względu na playlistę."""
+    ids = list(dict.fromkeys(i for i in track_ids if i))
+    results: list[dict] = []
+    with get_conn(db_path) as conn:
+        for start in range(0, len(ids), 500):  # limit zmiennych SQLite
+            chunk = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT
+                    t.*,
+                    te.bpm,
+                    te.deezer_id,
+                    te.preview_url,
+                    te.deezer_genre,
+                    te.tags_json AS track_tags_json,
+                    te.enriched_at AS track_enriched_at,
+                    te.mood_valence,
+                    te.mood_energy,
+                    te.mood_tags_json,
+                    te.mood_source,
+                    {_AUDIO_SELECT},
+                    ae.tags_json AS artist_tags_json,
+                    ae.genres_json AS artist_genres_json,
+                    ae.deezer_artist_id
+                FROM tracks t
+                LEFT JOIN track_enrichment te ON te.track_id = t.id
+                LEFT JOIN artist_enrichment ae ON ae.artist_key = LOWER(TRIM(t.primary_artist))
+                WHERE t.id IN ({placeholders})
+                """,
+                chunk,
+            ).fetchall()
+            for r in rows:
+                item = dict(r)
+                item["artists"] = json.loads(item.pop("artists_json") or "[]")
+                item["track_tags"] = json.loads(item.pop("track_tags_json") or "[]")
+                item["mood_tags"] = json.loads(item.pop("mood_tags_json") or "[]")
+                item["artist_tags"] = json.loads(item.pop("artist_tags_json") or "[]")
+                item["artist_genres"] = json.loads(item.pop("artist_genres_json") or "[]")
+                results.append(item)
+    return results
+
+
+def add_track_ban(track_id: str, bucket_key: str, db_path: Path = DB_PATH) -> None:
+    with get_conn(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO track_feedback (track_id, bucket_key, created_at) VALUES (?, ?, ?)",
+            (track_id, bucket_key, time.time()),
+        )
+
+
+def get_track_bans(db_path: Path = DB_PATH) -> dict[str, set[str]]:
+    """track_id -> zbiór grup, do których ten utwór ręcznie uznano za niepasujący."""
+    with get_conn(db_path) as conn:
+        rows = conn.execute("SELECT track_id, bucket_key FROM track_feedback").fetchall()
+    bans: dict[str, set[str]] = {}
+    for r in rows:
+        bans.setdefault(r["track_id"], set()).add(r["bucket_key"])
+    return bans
+
+
+def count_track_bans(db_path: Path = DB_PATH) -> int:
+    with get_conn(db_path) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM track_feedback").fetchone()[0])
+
+
+def clear_track_bans(db_path: Path = DB_PATH) -> int:
+    with get_conn(db_path) as conn:
+        cur = conn.execute("DELETE FROM track_feedback")
+        return cur.rowcount
 
 
 def get_all_known_track_keys(db_path: Path = DB_PATH) -> set[tuple[str, str]]:
@@ -378,6 +543,30 @@ def save_artist_enrichment(
         )
 
 
+def save_track_mood(
+    track_id: str,
+    valence: float | None,
+    energy: float | None,
+    tags: list[str] | None = None,
+    source: str = "llm",
+    db_path: Path = DB_PATH,
+) -> None:
+    """Zapisuje ocenę nastroju. Nie rusza enriched_at, więc BPM/podglądy nadal się dociągną."""
+    with get_conn(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO track_enrichment (track_id, mood_valence, mood_energy, mood_tags_json, mood_source)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(track_id) DO UPDATE SET
+                mood_valence=excluded.mood_valence,
+                mood_energy=excluded.mood_energy,
+                mood_tags_json=excluded.mood_tags_json,
+                mood_source=excluded.mood_source
+            """,
+            (track_id, valence, energy, json.dumps(tags or [], ensure_ascii=False), source),
+        )
+
+
 def save_track_enrichment(
     track_id: str,
     bpm: float | None = None,
@@ -414,3 +603,99 @@ def save_track_enrichment(
                 time.time(),
             ),
         )
+def save_exportify_rows(rows: list[dict], db_path: Path = DB_PATH) -> dict:
+    """Zapisuje dane z Exportify: gatunki, BPM oraz pełne audio features (valence, energy, danceability,
+    acousticness, instrumentalness, speechiness, liveness, loudness, tonacja, metrum), popularność,
+    flagę explicit i wytwórnię. Ocen modelu (LLM) nie rusza."""
+    empty = {"imported": 0, "with_genres": 0, "with_mood": 0, "with_bpm": 0, "missing_genres": 0, "with_audio": 0}
+    if not rows:
+        return empty
+
+    now = time.time()
+    with_genres = sum(1 for r in rows if r.get("tags"))
+    with_mood = sum(1 for r in rows if r.get("valence") is not None or r.get("energy") is not None)
+    with_bpm = sum(1 for r in rows if r.get("bpm") and r["bpm"] > 0)
+    with_audio = sum(1 for r in rows if r.get("acousticness") is not None or r.get("danceability") is not None)
+
+    with get_conn(db_path) as conn:
+        # Upewniamy się, że utwór istnieje w tabeli tracks (nie nadpisujemy danych pobranych ze Spotify)
+        conn.executemany(
+            """
+            INSERT INTO tracks (
+                id, uri, name, artists_json, primary_artist, primary_artist_id,
+                album_name, release_year, duration_ms, image_url, isrc, updated_at
+            ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, '', ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                release_year=COALESCE(tracks.release_year, excluded.release_year),
+                duration_ms=COALESCE(tracks.duration_ms, excluded.duration_ms),
+                isrc=COALESCE(tracks.isrc, excluded.isrc)
+            """,
+            [
+                (
+                    r["id"], r["uri"], r["name"], json.dumps(r["artists"], ensure_ascii=False),
+                    r["primary_artist"], r.get("album_name", ""), r.get("release_year"),
+                    r.get("duration_ms"), r.get("isrc"), now,
+                )
+                for r in rows
+            ],
+        )
+
+        conn.executemany(
+            """
+            INSERT INTO track_enrichment (
+                track_id, bpm, tags_json, source, enriched_at,
+                af_valence, af_energy, af_danceability, af_acousticness, af_instrumentalness,
+                af_speechiness, af_liveness, af_loudness, af_key, af_mode, af_time_signature,
+                ex_popularity, ex_explicit, ex_label
+            ) VALUES (?, ?, ?, 'exportify', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(track_id) DO UPDATE SET
+                bpm=COALESCE(excluded.bpm, track_enrichment.bpm),
+                tags_json=CASE
+                    WHEN excluded.tags_json != '[]' THEN excluded.tags_json
+                    ELSE track_enrichment.tags_json
+                END,
+                source=CASE
+                    WHEN excluded.tags_json != '[]' OR excluded.bpm IS NOT NULL THEN 'exportify'
+                    ELSE track_enrichment.source
+                END,
+                enriched_at=CASE
+                    WHEN excluded.bpm IS NOT NULL THEN COALESCE(track_enrichment.enriched_at, excluded.enriched_at)
+                    ELSE track_enrichment.enriched_at
+                END,
+                af_valence=COALESCE(excluded.af_valence, track_enrichment.af_valence),
+                af_energy=COALESCE(excluded.af_energy, track_enrichment.af_energy),
+                af_danceability=COALESCE(excluded.af_danceability, track_enrichment.af_danceability),
+                af_acousticness=COALESCE(excluded.af_acousticness, track_enrichment.af_acousticness),
+                af_instrumentalness=COALESCE(excluded.af_instrumentalness, track_enrichment.af_instrumentalness),
+                af_speechiness=COALESCE(excluded.af_speechiness, track_enrichment.af_speechiness),
+                af_liveness=COALESCE(excluded.af_liveness, track_enrichment.af_liveness),
+                af_loudness=COALESCE(excluded.af_loudness, track_enrichment.af_loudness),
+                af_key=COALESCE(excluded.af_key, track_enrichment.af_key),
+                af_mode=COALESCE(excluded.af_mode, track_enrichment.af_mode),
+                af_time_signature=COALESCE(excluded.af_time_signature, track_enrichment.af_time_signature),
+                ex_popularity=COALESCE(excluded.ex_popularity, track_enrichment.ex_popularity),
+                ex_explicit=COALESCE(excluded.ex_explicit, track_enrichment.ex_explicit),
+                ex_label=COALESCE(excluded.ex_label, track_enrichment.ex_label)
+            """,
+            [
+                (
+                    r["id"], r.get("bpm"), json.dumps(r.get("tags") or [], ensure_ascii=False),
+                    now if r.get("bpm") else None,
+                    r.get("valence"), r.get("energy"), r.get("danceability"), r.get("acousticness"),
+                    r.get("instrumentalness"), r.get("speechiness"), r.get("liveness"), r.get("loudness"),
+                    r.get("key"), r.get("mode"), r.get("time_signature"),
+                    r.get("popularity"), None if r.get("explicit") is None else int(bool(r["explicit"])),
+                    r.get("label") or None,
+                )
+                for r in rows
+            ],
+        )
+
+    return {
+        "imported": len(rows),
+        "with_genres": with_genres,
+        "with_mood": with_mood,
+        "with_bpm": with_bpm,
+        "with_audio": with_audio,
+        "missing_genres": len(rows) - with_genres,
+    }

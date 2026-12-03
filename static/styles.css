@@ -780,3 +780,87 @@ select:focus {
   display: flex;
   justify-content: center;
 }
+
+/* Nastrój utworu, poprawki ręczne, mapa nastrojów */
+.track-mood,
+.rec-mood {
+  margin-right: 6px;
+  cursor: help;
+}
+
+.btn-ban {
+  color: var(--muted);
+}
+
+.btn-ban:hover {
+  color: var(--danger);
+}
+
+.feedback-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+}
+
+.mood-map svg {
+  display: block;
+  width: 100%;
+  max-width: 760px;
+  height: auto;
+}
+
+.mood-map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 10px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 4px 10px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.legend-item:hover {
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.legend-item.active {
+  color: var(--text);
+  background: var(--surface-2);
+  border-color: var(--accent);
+}
+
+.legend-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+.exportify-box {
+  margin-top: 16px;
+  padding: 14px;
+  border-radius: 12px;
+  background: #141414;
+  border: 1px dashed var(--border);
+}
+
+.exportify-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}

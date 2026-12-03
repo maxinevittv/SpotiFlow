@@ -22,6 +22,9 @@ API_BASE = "https://api.spotify.com/v1"
 # In-memory PKCE state store keyed by OAuth `state`
 _PKCE_STATES: dict[str, dict[str, Any]] = {}
 
+_RATE_LIMIT_UNTIL: float = 0.0
+_LAST_REQUEST_AT: float = 0.0
+_REQUEST_LOCK: asyncio.Lock | None = None
 
 class SpotifyAPIError(Exception):
     def __init__(self, message: str, status_code: int = 400):
@@ -145,12 +148,35 @@ async def _api_request(
     json_body: dict | None = None,
     max_retries: int = 4,
 ) -> dict | list | None:
+    global _RATE_LIMIT_UNTIL, _LAST_REQUEST_AT, _REQUEST_LOCK
+    if _REQUEST_LOCK is None:
+        _REQUEST_LOCK = asyncio.Lock()
+
     url = path_or_url if path_or_url.startswith("http") else f"{API_BASE}{path_or_url}"
 
     for attempt in range(max_retries + 1):
-        token = await get_valid_access_token()
-        headers = {"Authorization": f"Bearer {token}"}
-        resp = await client.request(method, url, headers=headers, params=params, json=json_body)
+        async with _REQUEST_LOCK:
+            now = time.time()
+            if _RATE_LIMIT_UNTIL > now:
+                wait = _RATE_LIMIT_UNTIL - now
+                if wait > 90:
+                    mins = max(1, round(wait / 60))
+                    raise SpotifyAPIError(
+                        f"Spotify tymczasowo zablokowało zapytania (429). Odczekaj ok. {mins} min "
+                        f"({int(wait)} s) i nie zaznaczaj „Odśwież cache”, jeśli playlisty są już w bazie.",
+                        429,
+                    )
+                await asyncio.sleep(wait)
+
+            # Łagodne tempo (ok. 5 zapytań/s) chroni przed blokadą serii w Development Mode
+            since_last = time.time() - _LAST_REQUEST_AT
+            if since_last < 0.18:
+                await asyncio.sleep(0.18 - since_last)
+
+            token = await get_valid_access_token()
+            headers = {"Authorization": f"Bearer {token}"}
+            resp = await client.request(method, url, headers=headers, params=params, json=json_body)
+            _LAST_REQUEST_AT = time.time()
 
         if resp.status_code == 401 and attempt == 0:
             auth = db.get_auth_state()
@@ -159,8 +185,19 @@ async def _api_request(
                 continue
 
         if resp.status_code == 429:
-            retry_after = float(resp.headers.get("Retry-After", "2"))
-            await asyncio.sleep(min(max(retry_after, 1.0), 15.0))
+            try:
+                retry_after = float(resp.headers.get("Retry-After", "5"))
+            except ValueError:
+                retry_after = 5.0
+            _RATE_LIMIT_UNTIL = max(_RATE_LIMIT_UNTIL, time.time() + retry_after + 0.5)
+            if retry_after > 90:
+                mins = max(1, round(retry_after / 60))
+                raise SpotifyAPIError(
+                    f"Spotify ograniczyło zapytania (429). Odczekaj ok. {mins} min ({int(retry_after)} s). "
+                    "Wskazówka: jeśli masz już pobrane playlisty lub CSV z Exportify, nie zaznaczaj „Odśwież cache”.",
+                    429,
+                )
+            await asyncio.sleep(retry_after + 0.5)
             continue
 
         if resp.status_code == 204:
@@ -177,7 +214,7 @@ async def _api_request(
 
         return resp.json()
 
-    raise SpotifyAPIError("Przekroczono limit zapytań Spotify API (429).", 429)
+    raise SpotifyAPIError("Przekroczono limit zapytań Spotify API (429). Odczekaj 1–2 minuty.", 429)
 
 
 async def get_current_user() -> dict:
@@ -314,7 +351,7 @@ async def fetch_playlist_tracks(
         if playlist_id == "__liked_songs__":
             next_url: str | None = "/me/tracks?limit=50"
         else:
-            next_url = f"/playlists/{playlist_id}/items?limit=50"
+            next_url = f"/playlists/{playlist_id}/items?limit=50&additional_types=track"
 
         used_legacy_fallback = False
         while next_url:
@@ -324,10 +361,10 @@ async def fetch_playlist_tracks(
                 if (
                     not used_legacy_fallback
                     and playlist_id != "__liked_songs__"
-                    and exc.status_code in (400, 404)
+                    and exc.status_code == 404
                 ):
                     used_legacy_fallback = True
-                    next_url = f"/playlists/{playlist_id}/tracks?limit=50"
+                    next_url = f"/playlists/{playlist_id}/tracks?limit=50&additional_types=track"
                     continue
                 raise
 

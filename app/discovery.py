@@ -8,9 +8,129 @@ from collections import Counter
 
 import httpx
 
-from app import clustering, db, spotify
+from app import clustering, db, mood, spotify
 from app.config import load_config
 from app.enrichment import _deezer_get, _lastfm_get, clean_track_title
+from app.mood import MoodProfile, estimate_mood
+
+MIN_MOOD_SEEDS = 5  # tyle utworów ze znanym nastrojem potrzeba, żeby wyznaczyć „nastrój wzorca"
+MOOD_DROP_VALENCE_GAP = 0.4  # kandydat o tyle smutniejszy/radośniejszy od wzorca odpada
+MOOD_UNKNOWN_DISTANCE = 0.3  # kandydat bez oceny ląduje za dobrymi dopasowaniami, ale przed złymi
+
+
+def target_mood(tracks: list[dict] | None) -> MoodProfile | None:
+    """Średni nastrój playlisty-wzorca; None, gdy za mało utworów ma jakąkolwiek ocenę."""
+    vals: list[float] = []
+    ens: list[float] = []
+    for t in tracks or []:
+        m = estimate_mood(t)
+        if m.valence is not None:
+            vals.append(m.valence)
+        if m.energy is not None:
+            ens.append(m.energy)
+    v = sum(vals) / len(vals) if len(vals) >= MIN_MOOD_SEEDS else None
+    e = sum(ens) / len(ens) if len(ens) >= MIN_MOOD_SEEDS else None
+    if v is None and e is None:
+        return None
+    return MoodProfile(v, e, "target")
+
+
+def _mood_distance(target: MoodProfile, valence: float | None, energy: float | None) -> float | None:
+    dist, used = 0.0, False
+    if target.valence is not None and valence is not None:
+        dist += abs(target.valence - valence)
+        used = True
+    if target.energy is not None and energy is not None:
+        dist += 0.6 * abs(target.energy - energy)
+        used = True
+    return dist if used else None
+
+
+def rank_by_mood(candidates: list[dict], target: MoodProfile, rng=random) -> list[dict]:
+    """Odrzuca kandydatów o wyraźnie innym nastroju i układa resztę od najbliższych wzorcowi.
+
+    Odrobina losowości zostaje, żeby kolejne „Dołóż kolejne 24" nie dawało zawsze tego samego."""
+    scored: list[tuple[float, dict]] = []
+    for c in candidates:
+        m = c.get("mood") or {}
+        v, e = m.get("valence"), m.get("energy")
+        if target.valence is not None and v is not None and abs(target.valence - v) > MOOD_DROP_VALENCE_GAP:
+            continue
+        dist = _mood_distance(target, v, e)
+        scored.append(((MOOD_UNKNOWN_DISTANCE if dist is None else dist) + rng.random() * 0.15, c))
+    if not scored:  # nie zostawiamy użytkownika z pustą listą przez zbyt ostre sito
+        return candidates
+    scored.sort(key=lambda x: x[0])
+    return [c for _, c in scored]
+
+
+def _mood_reference_tracks(
+    mood_seed_tracks: list[dict] | None,
+    seed_tracks: list[dict] | None,
+    seed_artists: list[str] | None,
+) -> list[dict]:
+    if mood_seed_tracks:
+        return mood_seed_tracks
+    if not seed_tracks:
+        return []
+    if seed_artists:
+        wanted = {a.strip().lower() for a in seed_artists}
+        picked = [t for t in seed_tracks if (t.get("primary_artist") or "").strip().lower() in wanted]
+        if len(picked) >= MIN_MOOD_SEEDS:
+            return picked
+    return seed_tracks
+
+
+async def _attach_candidate_moods(candidates: list[dict], cfg) -> None:
+    """Dokleja kandydatom ocenę nastroju: heurystyki, a gdy jest klucz API — także model językowy."""
+    for c in candidates:
+        meta = db.get_artist_enrichment(c["artist"]) or {}
+        m = estimate_mood(
+            {
+                "name": c["name"],
+                "album_name": c.get("album", ""),
+                "primary_artist": c["artist"],
+                "artist_genres": meta.get("genres", []),
+                "artist_tags": meta.get("tags", []),
+            }
+        )
+        if m.valence is not None or m.energy is not None:
+            c["mood"] = {"valence": m.valence, "energy": m.energy, "source": m.source}
+
+    if not cfg.llm_api_key:
+        return
+    items = [
+        mood.make_prompt_item(
+            i, c["name"], c["artist"], c.get("album", ""), None,
+            (db.get_artist_enrichment(c["artist"]) or {}).get("genres", []),
+        )
+        for i, c in enumerate(candidates)
+    ]
+    chunks = [items[i : i + mood.LLM_BATCH_SIZE] for i in range(0, len(items), mood.LLM_BATCH_SIZE)]
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            results = await asyncio.gather(
+                *[
+                    mood.rate_items(client, cfg.llm_api_key, chunk, model=cfg.llm_model, base_url=cfg.llm_base_url)
+                    for chunk in chunks
+                ],
+                return_exceptions=True,
+            )
+    except Exception:
+        return
+    for parsed in results:
+        if not isinstance(parsed, dict):  # np. MoodLLMError — zostają same heurystyki
+            continue
+        for i, res in parsed.items():
+            if res["valence"] is not None or res["energy"] is not None:
+                candidates[i]["mood"] = {"valence": res["valence"], "energy": res["energy"], "source": "llm"}
+
+
+async def rank_candidates_by_mood(candidates: list[dict], target: MoodProfile, cfg, limit: int) -> list[dict]:
+    head_size = min(len(candidates), max(limit * 3, 40))
+    head, tail = candidates[:head_size], candidates[head_size:]
+    await _attach_candidate_moods(head, cfg)
+    return rank_by_mood(head, target) + tail
 
 
 def _is_known_track(artist: str, title: str, known_keys: set[tuple[str, str]]) -> bool:
@@ -48,6 +168,7 @@ async def discover_recommendations(
     exclude_presets: list[str] | None = None,
     exclude_keywords: list[str] | None = None,
     exclude_items: list[dict] | None = None,
+    mood_seed_tracks: list[dict] | None = None,
 ) -> list[dict]:
     """Find fresh tracks matching seed vibe, excluding known library, filtered genres & already shown items."""
     cfg = load_config()
@@ -236,8 +357,13 @@ async def discover_recommendations(
 
     random.shuffle(candidates)
 
+    # Dobór pod nastrój wzorca: smutna playlista nie dostaje wesołych propozycji (i odwrotnie)
+    target = target_mood(_mood_reference_tracks(mood_seed_tracks, seed_tracks, seed_artists))
+    if target is not None and candidates:
+        candidates = await rank_candidates_by_mood(candidates, target, cfg, limit)
+
     if resolve_spotify and candidates:
-        sp_sem = asyncio.Semaphore(4)
+        sp_sem = asyncio.Semaphore(1)
         seen_ids: set[str] = set(session_excluded_ids)
         out: list[dict] = []
 
@@ -245,7 +371,9 @@ async def discover_recommendations(
             async with sp_sem:
                 try:
                     sp = await spotify.search_spotify_track(item["artist"], item["name"])
-                except spotify.SpotifyAPIError:
+                except spotify.SpotifyAPIError as exc:
+                    if exc.status_code == 429:
+                        raise
                     sp = None
                 if not sp:
                     return None
@@ -261,6 +389,7 @@ async def discover_recommendations(
                     "spotify_url": sp.get("spotify_url", ""),
                     "seed_reason": item["seed_reason"],
                     "source": item["source"],
+                    "mood": item.get("mood"),
                 }
 
         offset = 0
@@ -282,5 +411,3 @@ async def discover_recommendations(
         return out[:limit]
 
     return candidates[:limit]
-
-    return selected

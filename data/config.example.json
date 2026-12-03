@@ -1,0 +1,10 @@
+{
+  "spotify_client_id": "",
+  "spotify_client_secret": "",
+  "redirect_uri": "http://127.0.0.1:8888/callback",
+  "lastfm_api_key": "",
+  "llm_api_key": "",
+  "llm_base_url": "https://openrouter.ai/api/v1",
+  "llm_model": "z-ai/glm-5.3-flash",
+  "port": 8888
+}

@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app import clustering, db, discovery, enrichment, spotify
+from app import clustering, db, discovery, enrichment, mood, spotify
 from app.config import RESOURCE_DIR, load_config, save_config
 
 STATIC_DIR = RESOURCE_DIR / "static"
@@ -36,15 +36,19 @@ if STATIC_DIR.exists():
 class ConfigPayload(BaseModel):
     spotify_client_id: str | None = None
     lastfm_api_key: str | None = None
+    llm_api_key: str | None = None
+    llm_base_url: str | None = None
+    llm_model: str | None = None
     redirect_uri: str | None = None
 
 
 class AnalyzePayload(BaseModel):
     playlist_ids: list[str] = Field(min_length=1)
-    mode: str = "vibes"
+    mode: str = "ai_vibes"
     num_clusters: int = Field(default=8, ge=2, le=20)
     force_refresh: bool = False
     enrich_bpm: bool = False
+    llm_mood: bool = True
     exclude_presets: list[str] = Field(default_factory=list)
     exclude_keywords: list[str] = Field(default_factory=list)
     allow_overlap: bool = True
@@ -56,7 +60,7 @@ class AnalyzePayload(BaseModel):
 
 class ReclusterPayload(BaseModel):
     playlist_ids: list[str] = Field(min_length=1)
-    mode: str = "vibes"
+    mode: str = "ai_vibes"
     num_clusters: int = Field(default=8, ge=2, le=20)
     split_large_buckets: bool = False
     exclude_presets: list[str] = Field(default_factory=list)
@@ -70,6 +74,37 @@ class ReclusterPayload(BaseModel):
 
 class TagsLookupPayload(BaseModel):
     playlist_ids: list[str] = Field(default_factory=list)
+
+
+class ExportifyFileItem(BaseModel):
+    filename: str = ""
+    content: str = ""
+
+
+class ExportifyImportPayload(BaseModel):
+    files: list[ExportifyFileItem] = Field(min_length=1)
+
+
+class ClusterNameInput(BaseModel):
+    cluster_id: str
+    title: str = ""
+    description: str = ""
+    track_count: int = 0
+    top_tags: list[str] = Field(default_factory=list)
+    sample_artists: list[str] = Field(default_factory=list)
+    sample_tracks: list[str] = Field(default_factory=list)
+    bpm_avg: int | None = None
+    year_range: str = ""
+    avg_valence: float | None = None
+    avg_energy: float | None = None
+    popularity_avg: float | None = None
+    danceability_avg: float | None = None
+    acousticness_avg: float | None = None
+
+
+class NameClustersPayload(BaseModel):
+    clusters: list[ClusterNameInput] = Field(min_length=1)
+    avoid_names: list[str] = Field(default_factory=list)
 
 
 class PlaylistCreateItem(BaseModel):
@@ -87,18 +122,25 @@ class AddTracksPayload(BaseModel):
     track_uris: list[str] = Field(min_length=1)
 
 
+class DiscoverExcludeItem(BaseModel):
+    id: str = ""
+    artist: str = ""
+    name: str = ""
+
+
 class DiscoverPayload(BaseModel):
     playlist_ids: list[str] = Field(default_factory=list)
     seed_artists: list[str] = Field(default_factory=list)
+    seed_track_ids: list[str] = Field(default_factory=list, max_length=400)
     limit: int = Field(default=24, ge=5, le=50)
     exclude_presets: list[str] = Field(default_factory=list)
     exclude_keywords: list[str] = Field(default_factory=list)
     exclude_items: list[DiscoverExcludeItem] = Field(default_factory=list)
 
-class DiscoverExcludeItem(BaseModel):
-    id: str = ""
-    artist: str = ""
-    name: str = ""
+
+class BanPayload(BaseModel):
+    track_id: str = Field(min_length=1)
+    bucket_key: str = Field(min_length=1)
 
 
 @app.get("/")
@@ -124,6 +166,7 @@ async def get_status():
         },
         "playlists_count": len(playlists),
         "exclusion_presets": clustering.list_exclusion_presets(),
+        "feedback_count": db.count_track_bans(),
     }
 
 
@@ -193,6 +236,104 @@ async def sync_playlists():
     return {"playlists": playlists}
 
 
+@app.post("/api/import/exportify")
+async def import_exportify(payload: ExportifyImportPayload):
+    all_rows: dict[str, dict] = {}
+    for f in payload.files:
+        for row in enrichment.parse_exportify_csv(f.content):
+            tid = row["id"]
+            if tid not in all_rows:
+                all_rows[tid] = row
+            else:
+                merged_tags = list(dict.fromkeys((all_rows[tid].get("tags") or []) + (row.get("tags") or [])))
+                all_rows[tid]["tags"] = merged_tags
+    if not all_rows:
+        raise HTTPException(status_code=400, detail="Nie znaleziono prawidłowych utworów w przesłanych plikach CSV.")
+    stats = db.save_exportify_rows(list(all_rows.values()))
+    return {"ok": True, **stats}
+
+
+async def _cluster_with_mode(
+    tracks: list[dict],
+    mode: str,
+    num_clusters: int,
+    min_cluster_size: int,
+    split_large_buckets: bool,
+    exclude_presets: list[str],
+    exclude_keywords: list[str],
+    allow_overlap: bool,
+    max_tracks: int | None,
+    max_duration_minutes: int | None,
+    limit_mode: str,
+    bans: dict[str, set[str]],
+) -> dict:
+    cfg = load_config()
+    ai_note: str | None = None
+    if mode == "ai_vibes" and not cfg.llm_api_key:
+        ai_note = "Tryb AI Moods wymaga klucza w ⚙️ Ustawieniach — użyłam grupowania offline (Nastroje & Energia)."
+    if mode == "ai_vibes" and cfg.llm_api_key:
+        kept, _ = clustering.filter_excluded_tracks(
+            clustering._dedupe_tracks(tracks),
+            exclude_presets=exclude_presets,
+            exclude_keywords=exclude_keywords,
+        )
+        if kept:
+            micro_summaries, id_to_tracks = clustering.build_mood_micro_groups(kept)
+            existing_names = [
+                p["name"]
+                for p in db.list_playlists()
+                if p.get("is_owned") and p.get("id") != "__liked_songs__" and p.get("name")
+            ]
+            try:
+                ai_plan = await mood.design_dynamic_mood_playlists(
+                    micro_groups=micro_summaries,
+                    existing_playlist_names=existing_names,
+                    target_count=num_clusters,
+                    allow_overlap=allow_overlap,
+                    api_key=cfg.llm_api_key,
+                    model=cfg.llm_model,
+                    base_url=cfg.llm_base_url,
+                )
+            except mood.MoodLLMError as exc:
+                ai_plan = []
+                ai_note = f"AI nie zwróciło planu playlist ({exc}) — użyłam grupowania offline."
+            else:
+                if not ai_plan:
+                    ai_note = "AI nie zwróciło użytecznego planu playlist (spróbuj ponownie albo zmień model) — użyłam grupowania offline."
+            if ai_plan:
+                return clustering.assemble_ai_clusters(
+                    raw_tracks=tracks,
+                    ai_plan=ai_plan,
+                    id_to_tracks=id_to_tracks,
+                    min_cluster_size=min_cluster_size,
+                    exclude_presets=exclude_presets,
+                    exclude_keywords=exclude_keywords,
+                    max_tracks=max_tracks,
+                    max_duration_minutes=max_duration_minutes,
+                    limit_mode=limit_mode,
+                    allow_overlap=allow_overlap,
+                )
+
+    effective_mode = "vibes" if mode == "ai_vibes" else mode
+    result = clustering.cluster_tracks(
+        tracks,
+        mode=effective_mode,
+        num_clusters=num_clusters,
+        min_cluster_size=min_cluster_size,
+        split_large_buckets=split_large_buckets,
+        exclude_presets=exclude_presets,
+        exclude_keywords=exclude_keywords,
+        allow_overlap=allow_overlap,
+        max_tracks=max_tracks,
+        max_duration_minutes=max_duration_minutes,
+        limit_mode=limit_mode,
+        bans=bans,
+    )
+    if ai_note:
+        result["ai_note"] = ai_note
+    return result
+
+
 async def _run_analyze_job(job_id: str, payload: AnalyzePayload) -> None:
     job = _JOBS[job_id]
     try:
@@ -202,13 +343,7 @@ async def _run_analyze_job(job_id: str, payload: AnalyzePayload) -> None:
         for idx, pid in enumerate(payload.playlist_ids, start=1):
             p_meta = playlists_by_id.get(pid) or {}
             p_name = p_meta.get("name") or pid
-            cached_count = int(p_meta.get("cached_count") or 0)
-            expected_count = int(p_meta.get("track_count") or 0)
-
-            needs_fetch = payload.force_refresh or cached_count == 0 or (
-                expected_count > 0 and cached_count < expected_count * 0.9
-            )
-            if needs_fetch:
+            if db.playlist_needs_fetch(p_meta, payload.force_refresh):
                 job["phase"] = "fetching"
                 job["message"] = f"Pobieram playlistę ({idx}/{total_playlists}): {p_name}..."
                 job["current"] = idx - 1
@@ -246,25 +381,54 @@ async def _run_analyze_job(job_id: str, payload: AnalyzePayload) -> None:
 
         # Reload tracks with enrichment attached
         enriched_tracks = db.get_tracks_for_playlists(payload.playlist_ids)
+
+        cfg = load_config()
+        mood_stats = None
+        if payload.llm_mood and cfg.llm_api_key:
+            job["phase"] = "mood"
+            job["message"] = "Oceniam nastrój utworów..."
+            job["current"] = 0
+            job["total"] = 1
+
+            def _on_mood(done: int, total: int):
+                job["current"] = done
+                job["total"] = max(total, 1)
+                job["message"] = f"Oceniam nastrój utworów: {done}/{total}..."
+
+            mood_stats = await mood.label_tracks_with_llm(
+                enriched_tracks,
+                cfg.llm_api_key,
+                model=cfg.llm_model,
+                base_url=cfg.llm_base_url,
+                force_refresh=payload.force_refresh,
+                progress_cb=_on_mood,
+            )
+            enriched_tracks = db.get_tracks_for_playlists(payload.playlist_ids)
+
         job["phase"] = "clustering"
         job["message"] = "Układam tematyczne playlisty..."
-        result = clustering.cluster_tracks(
-            enriched_tracks,
+        result = await _cluster_with_mode(
+            tracks=enriched_tracks,
             mode=payload.mode,
             num_clusters=payload.num_clusters,
             min_cluster_size=payload.min_cluster_size,
+            split_large_buckets=False,
             exclude_presets=payload.exclude_presets,
             exclude_keywords=payload.exclude_keywords,
             allow_overlap=payload.allow_overlap,
             max_tracks=payload.max_tracks,
             max_duration_minutes=payload.max_duration_minutes,
             limit_mode=payload.limit_mode,
+            bans=db.get_track_bans(),
         )
         result["enrichment_stats"] = enrich_stats
+        result["mood_stats"] = mood_stats
         job["result"] = result
         job["phase"] = "done"
         job["done"] = True
         job["message"] = f"Gotowe! Utworzono {len(result['clusters'])} grup tematycznych."
+        if mood_stats and mood_stats.get("error"):
+            job["message"] += f" Uwaga: {mood_stats['error']}"
     except Exception as exc:
         job["phase"] = "error"
         job["done"] = True
@@ -314,8 +478,8 @@ async def recluster_cached(payload: ReclusterPayload):
             status_code=400,
             detail="Brak pobranych utworów dla wybranych playlist. Najpierw kliknij Analizuj.",
         )
-    return clustering.cluster_tracks(
-        tracks,
+    return await _cluster_with_mode(
+        tracks=tracks,
         mode=payload.mode,
         num_clusters=payload.num_clusters,
         min_cluster_size=payload.min_cluster_size,
@@ -326,7 +490,43 @@ async def recluster_cached(payload: ReclusterPayload):
         max_tracks=payload.max_tracks,
         max_duration_minutes=payload.max_duration_minutes,
         limit_mode=payload.limit_mode,
+        bans=db.get_track_bans(),
     )
+
+
+@app.post("/api/clusters/name")
+async def generate_names_for_clusters(payload: NameClustersPayload):
+    cfg = load_config()
+    existing_names = [
+        p["name"]
+        for p in db.list_playlists()
+        if p.get("is_owned") and p.get("id") != "__liked_songs__" and p.get("name")
+    ]
+    try:
+        names, used_llm = await mood.generate_cluster_names(
+            clusters=[c.model_dump() for c in payload.clusters],
+            existing_playlist_names=existing_names,
+            avoid_names=payload.avoid_names,
+            api_key=cfg.llm_api_key,
+            model=cfg.llm_model,
+            base_url=cfg.llm_base_url,
+        )
+    except mood.MoodLLMError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"names": names, "used_llm": used_llm}
+
+
+@app.post("/api/feedback/ban")
+async def ban_track_from_bucket(payload: BanPayload):
+    """Zapamiętuje, że utwór nie pasuje do danej grupy — kolejne analizy go tam nie wstawią."""
+    db.add_track_ban(payload.track_id, payload.bucket_key)
+    return {"ok": True, "feedback_count": db.count_track_bans()}
+
+
+@app.post("/api/feedback/clear")
+async def clear_feedback():
+    removed = db.clear_track_bans()
+    return {"ok": True, "removed": removed, "feedback_count": 0}
 
 
 @app.post("/api/playlists/create")
@@ -361,6 +561,7 @@ async def discover_music(payload: DiscoverPayload):
     seed_tracks = (
         db.get_tracks_for_playlists(payload.playlist_ids) if payload.playlist_ids else None
     )
+    mood_seed_tracks = db.get_tracks_by_ids(payload.seed_track_ids) if payload.seed_track_ids else None
     try:
         recs = await discovery.discover_recommendations(
             seed_tracks=seed_tracks,
@@ -370,6 +571,7 @@ async def discover_music(payload: DiscoverPayload):
             exclude_presets=payload.exclude_presets,
             exclude_keywords=payload.exclude_keywords,
             exclude_items=[item.model_dump() for item in payload.exclude_items],
+            mood_seed_tracks=mood_seed_tracks,
         )
     except spotify.SpotifyAPIError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc

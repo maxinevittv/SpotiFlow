@@ -9,27 +9,36 @@ from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 
 from app.enrichment import clean_track_title
+from app.mood import MoodProfile, estimate_mood
 
 _POLISH_CHARS_RE = re.compile(r"[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]")
 _JAPANESE_CHARS_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
 _CJK_CHARS_RE = re.compile(r"[\u4e00-\u9fff]")
 
 _CLASSICAL_TITLE_RE = re.compile(
-    r"\b(?:symphony|concerto|sonata|nocturne|overture|requiem|philharmonic|orchestra|chamber music|etude|opus|op\.\s*\d+|bwv\s*\d+|kv\s*\d+|original (?:motion picture |game |video game )?soundtrack|film score|game soundtrack)\b",
+    r"\b(?:symphony|concerto|sonata|nocturne|overture|requiem|philharmonic|orchestra|chamber music|etude|opus|op\.\s*\d+|bwv\s*\d+|kv\s*\d+)\b",
     re.IGNORECASE,
 )
 _OST_TITLE_RE = re.compile(
-    r"(?:\bost\b|\bsoundtrack\b|\boriginal score\b|\bmain theme\b)",
+    r"(?:\bost\b|\bsoundtrack\b|\boriginal score\b|\bmain theme\b|\bfilm score\b|\bgame soundtrack\b)",
     re.IGNORECASE,
 )
+# Klasyka właściwa: kompozytorzy epoki klasycznej i neoklasyka (fortepian, kameralistyka).
 _CLASSICAL_COMPOSERS: tuple[str, ...] = (
     "chopin", "mozart", "beethoven", "johann sebastian bach", "j.s. bach", "vivaldi",
     "tchaikovsky", "debussy", "rachmaninoff", "ravel", "liszt", "schubert", "schumann",
     "brahms", "mahler", "handel", "haydn", "verdi", "puccini", "prokofiev", "shostakovich",
     "erik satie", "ludovico einaudi", "max richter", "olafur arnalds", "yiruma",
-    "joe hisaishi", "nobuo uematsu", "hiroyuki sawano", "koji kondo", "yoko shimomura",
-    "hans zimmer", "john williams", "howard shore", "ramin djawadi", "jeremy soule",
-    "toby fox", "masayoshi soken", "keiichi okabe",
+)
+# Ścieżki dźwiękowe z gier i filmów zachodnich — osobno od klasyki.
+_OST_COMPOSERS: tuple[str, ...] = (
+    "nobuo uematsu", "koji kondo", "yoko shimomura", "keiichi okabe", "masayoshi soken",
+    "jeremy soule", "toby fox", "hans zimmer", "john williams", "howard shore", "ramin djawadi",
+)
+# Kompozytorzy muzyki z anime (w tym filmów Ghibli) — ich OST ma trafiać do japońskich, nie do OST.
+_ANIME_COMPOSERS: tuple[str, ...] = (
+    "joe hisaishi", "hiroyuki sawano", "yuki kajiura", "yoko kanno", "kenji kawai",
+    "shiro sagisu", "taku iwasaki", "michiru oshima", "yasuharu takanashi", "kohei tanaka",
 )
 
 _JAPANESE_ARTISTS_HINT: set[str] = {
@@ -62,6 +71,10 @@ _HYPE_TITLE_RE = re.compile(
 )
 
 
+# Tokeny pomocnicze (nie opisują stylu): epoka, tempo, artysta, nastrój, cechy audio
+_NON_STYLE_PREFIXES = ("era_", "tempo_", "artist:", "mood_", "feat_")
+
+
 @dataclass(frozen=True)
 class MoodBucket:
     key: str
@@ -88,18 +101,30 @@ EXCLUSION_PRESETS: tuple[ExclusionPreset, ...] = (
             "thrash", "metalcore", "deathcore", "nu metal", "doom metal",
             "power metal", "progressive metal", "symphonic metal", "djent",
             "grindcore", "hardcore", "screamo", "industrial metal", "sludge",
+            "metal alternatywny", "metal progresywny", "metal symfoniczny",
+            "gotycki metal", "średniowieczny metal", "melodyjny death metal",
+            "groove metal", "stoner metal", "sludge metal", "drone metal",
+            "speed metal", "glam metal", "rap metal", "mathcore", "trap metal",
         ),
     ),
     ExclusionPreset(
-        key="classical_ost",
-        label="🎻 Klasyka / Filmowa & Growa (OST, symfonie, orkiestra)",
+        key="classical",
+        label="🎻 Klasyka & Orkiestra (symfonie, fortepian, opera)",
         keywords=(
-            "classical", "orchestral", "symphony", "opera", "baroque",
-            "neoclassical", "contemporary classical", "modern classical",
-            "classical crossover", "chamber music", "solo piano",
-            "soundtrack", "soundtracks", "films/games", "films", "games",
-            "video game", "video game music", "vgm", "score", "cinematic",
-            "ost", "anime ost", "film score", "game music",
+            "classical", "orchestral", "symphony", "opera", "baroque", "neoclassical",
+            "contemporary classical", "modern classical", "classical crossover",
+            "chamber music", "solo piano",
+            "muzyka klasyczna", "współczesna muzyka klasyczna", "neoklasycyzm",
+            "minimalizm", "crossover muzyki klasycznej",
+        ),
+    ),
+    ExclusionPreset(
+        key="game_ost",
+        label="🎮 OST z Gier & Filmów",
+        keywords=(
+            "soundtrack", "soundtracks", "films/games", "films", "games", "video game",
+            "video game music", "vgm", "score", "cinematic", "ost", "film score",
+            "game music", "ścieżka dźwiękowa", "ścieżki dźwiękowe",
         ),
     ),
     ExclusionPreset(
@@ -108,7 +133,9 @@ EXCLUSION_PRESETS: tuple[ExclusionPreset, ...] = (
         keywords=(
             "japanese", "j-pop", "jpop", "j-rock", "jrock", "anime",
             "vocaloid", "city pop", "shibuya-kei", "asian music", "asian",
-            "k-pop", "kpop", "c-pop", "visual kei", "kayokyoku", "enka",
+            "k-pop", "kpop", "c-pop", "visual kei", "kayokyoku", "kayōkyoku", "enka",
+            "japońskie", "japońskie indie", "japoński",
+            "tajski hip-hop", "tajski pop", "tajski trap", "t-pop", "luk thung", "tajwański pop",
         ),
     ),
     ExclusionPreset(
@@ -117,6 +144,8 @@ EXCLUSION_PRESETS: tuple[ExclusionPreset, ...] = (
         keywords=(
             "singer-songwriter", "singer/songwriter", "singer & songwriter",
             "songwriter", "folk", "indie folk", "acoustic", "americana", "country",
+            "wokaliści i autorzy piosenek", "akustyczny pop", "tradycyjny folk",
+            "neofolk", "muzyka celtycka", "średniowiecze", "klasyki country",
         ),
     ),
     ExclusionPreset(
@@ -133,47 +162,66 @@ EXCLUSION_PRESETS: tuple[ExclusionPreset, ...] = (
         keywords=(
             "electronic", "electro", "techno", "house", "edm", "trance",
             "dubstep", "hardstyle", "drum and bass", "dnb",
+            "eurodance", "italo disco", "italo dance", "hi-nrg", "ebm",
+            "big room", "new rave", "electroclash", "dub techno",
         ),
     ),
     ExclusionPreset(
         key="hiphop",
         label="🎤 Hip-Hop / Rap / Trap",
-        keywords=("hip-hop", "hip hop", "rap", "trap", "drill", "grime", "boom bap"),
+        keywords=(
+            "hip-hop", "hip hop", "rap", "trap", "drill", "grime", "boom bap",
+            "emo rap", "west coast hip-hop", "norweski hip-hop", "francuski rap", "niemiecki hip-hop",
+        ),
+    ),
+    ExclusionPreset(
+        key="explicit",
+        label="🔞 Wulgarne (explicit) — działa dla utworów z importu Exportify",
+        keywords=(),  # obsługiwane osobno: flaga explicit z Exportify, nie słowa kluczowe
     ),
     ExclusionPreset(
         key="holiday_kids",
         label="🎄 Świąteczne / Dla dzieci",
-        keywords=("christmas", "holiday", "xmas", "kids", "children", "lullaby"),
+        keywords=("christmas", "holiday", "xmas", "kids", "children", "lullaby", "boże narodzenie"),
     ),
 )
 
 _EXCLUSION_PRESET_MAP: dict[str, ExclusionPreset] = {p.key: p for p in EXCLUSION_PRESETS}
+_EXCLUSION_PRESET_MAP["classical_ost"] = ExclusionPreset(
+    "classical_ost", "Klasyka + OST",
+    _EXCLUSION_PRESET_MAP["classical"].keywords + _EXCLUSION_PRESET_MAP["game_ost"].keywords,
+)
 
 MOOD_BUCKETS: tuple[MoodBucket, ...] = (
     MoodBucket("polish", "🇵🇱 Polski Klimat", "Polskie utwory — rap, rock, pop i alternatywa znad Wisły", ("polish", "polski", "polskie", "polska", "pl", "polish rap", "polish hip-hop", "polish rock", "disco polo")),
-    MoodBucket("japanese", "🇯🇵 J-Pop / Anime & Azja", "Japońskie brzmienia, J-Pop, J-Rock, Anime, City Pop i muzyka azjatycka", ("japanese", "j-pop", "jpop", "j-rock", "jrock", "anime", "vocaloid", "city pop", "shibuya-kei", "asian music", "asian", "k-pop", "kpop", "c-pop", "visual kei", "kayokyoku", "enka")),
-    MoodBucket("classical_ost", "🎻 Klasyka, Film & Gry (OST)", "Muzyka klasyczna, orkiestrowa oraz ścieżki dźwiękowe z filmów i gier", ("classical", "orchestral", "symphony", "opera", "baroque", "neoclassical", "contemporary classical", "modern classical", "chamber music", "soundtrack", "soundtracks", "films/games", "films", "games", "video game", "video game music", "vgm", "score", "cinematic", "ost", "anime ost", "film score")),
-    MoodBucket("singer_songwriter", "🪕 Singer-Songwriter, Folk & Akustycznie", "Utwory akustyczne, folkowe, poetyckie i singer-songwriter", ("singer-songwriter", "singer/songwriter", "singer & songwriter", "songwriter", "folk", "indie folk", "acoustic", "americana", "country", "chanson", "unplugged", "folktronica")),
-    MoodBucket("metal", "🤘 Metal & Ciężkie Brzmienia", "Metal, metalcore, death, black, thrash i ciężkie gitarowe riffy", ("metal", "heavy metal", "death metal", "black metal", "thrash metal", "thrash", "metalcore", "deathcore", "nu metal", "doom metal", "power metal", "progressive metal", "symphonic metal", "djent", "grindcore", "hardcore", "screamo", "industrial metal", "sludge")),
-    MoodBucket("chill", "🌙 Nocny Chill / Ambient & Lo-Fi", "Spokojne, klimatyczne brzmienia na wieczór, skupienie i relaks", ("ambient", "chill", "chillout", "lo-fi", "lofi", "downtempo", "trip-hop", "sleep", "study", "melancholic", "sad", "dream pop", "shoegaze", "chillwave"), bpm_max=96.0),
-    MoodBucket("electronic", "⚡ Elektronika / Energia & Klub", "Taneczne, energetyczne sety: house, techno, synthwave, EDM i trening", ("electro", "electronic", "techno", "house", "dance", "edm", "trance", "drum and bass", "dnb", "dubstep", "synthwave", "club", "deep house", "electronica", "idm", "hardstyle", "gym", "workout", "party"), bpm_min=124.0),
-    MoodBucket("hiphop", "🎤 Hip-Hop / Rap & Trap", "Bity, rap, trap i miejski groove", ("hip-hop", "hip hop", "rap", "trap", "drill", "grime", "boom bap", "rap/hip hop")),
-    MoodBucket("rock", "🎸 Rock / Alternatywa & Indie", "Gitary, alternatywa, indie rock, punk i post-punk", ("rock", "indie", "alternative", "punk", "grunge", "post-punk", "hard rock", "classic rock", "indie rock", "emo", "garage", "britpop")),
-    MoodBucket("groove", "🎷 Soul / R&B / Funk & Jazz", "Ciepły groove, soul, funk, jazz i współczesne R&B", ("soul", "r&b", "rnb", "funk", "disco", "jazz", "neo-soul", "blues", "motown")),
-    MoodBucket("pop", "🎹 Pop & Lekkie Brzmienia", "Wpadające w ucho melodie, synth-pop, indie pop i mainstream", ("pop", "synthpop", "electropop", "indie pop", "dance pop", "international pop")),
+    MoodBucket("japanese", "🇯🇵 J-Pop / Anime & Azja", "Japońskie brzmienia, J-Pop, J-Rock, Anime, City Pop i muzyka azjatycka", ("japanese", "j-pop", "jpop", "j-rock", "jrock", "anime", "vocaloid", "city pop", "shibuya-kei", "asian music", "asian", "k-pop", "kpop", "c-pop", "visual kei", "kayokyoku", "kayōkyoku", "enka", "japońskie", "japońskie indie", "japoński", "tajski hip-hop", "tajski pop", "tajski trap", "t-pop", "luk thung", "tajwański pop")),
+    MoodBucket("classical", "🎻 Klasyka & Orkiestra", "Muzyka klasyczna, orkiestrowa, neoklasyka i fortepian", ("classical", "orchestral", "symphony", "opera", "baroque", "neoclassical", "contemporary classical", "modern classical", "chamber music", "solo piano", "muzyka klasyczna", "współczesna muzyka klasyczna", "neoklasycyzm", "minimalizm", "crossover muzyki klasycznej")),
+    MoodBucket("game_ost", "🎮 OST z Gier & Filmów", "Ścieżki dźwiękowe z gier i filmów (muzyka z anime trafia do japońskich)", ("soundtrack", "soundtracks", "films/games", "films", "games", "video game", "video game music", "vgm", "score", "cinematic", "ost", "film score", "game music", "ścieżka dźwiękowa", "ścieżki dźwiękowe")),
+    MoodBucket("singer_songwriter", "🪕 Singer-Songwriter, Folk & Akustycznie", "Utwory akustyczne, folkowe, poetyckie i singer-songwriter", ("singer-songwriter", "singer/songwriter", "singer & songwriter", "songwriter", "folk", "indie folk", "acoustic", "americana", "country", "chanson", "unplugged", "folktronica", "wokaliści i autorzy piosenek", "akustyczny pop", "tradycyjny folk", "neofolk", "ambient folk", "anti-folk", "folk-pop", "muzyka celtycka", "średniowiecze", "klasyki country", "muzyka tradycyjna", "szanty", "bluegrass")),
+    MoodBucket("metal", "🤘 Metal & Ciężkie Brzmienia", "Metal, metalcore, death, black, thrash i ciężkie gitarowe riffy", ("metal", "heavy metal", "death metal", "black metal", "thrash metal", "thrash", "metalcore", "deathcore", "nu metal", "doom metal", "power metal", "progressive metal", "symphonic metal", "djent", "grindcore", "hardcore", "screamo", "industrial metal", "sludge", "metal alternatywny", "metal progresywny", "metal symfoniczny", "gotycki metal", "średniowieczny metal", "melodyjny death metal", "groove metal", "stoner metal", "sludge metal", "drone metal", "speed metal", "glam metal", "rap metal", "mathcore", "trap metal")),
+    MoodBucket("chill", "🌙 Nocny Chill / Ambient & Lo-Fi", "Spokojne, klimatyczne brzmienia na wieczór, skupienie i relaks", ("ambient", "chill", "chillout", "lo-fi", "lofi", "downtempo", "trip-hop", "trip hop", "chillstep", "sleep", "study", "melancholic", "sad", "dream pop", "shoegaze", "chillwave", "slowcore", "new age", "drone"), bpm_max=96.0),
+    MoodBucket("electronic", "⚡ Elektronika / Energia & Klub", "Taneczne, energetyczne sety: house, techno, synthwave, EDM i trening", ("electro", "electronic", "techno", "house", "dance", "edm", "trance", "drum and bass", "dnb", "dubstep", "synthwave", "vaporwave", "club", "deep house", "organic house", "tropical house", "electronica", "idm", "hardstyle", "gym", "workout", "party", "eurodance", "italo disco", "italo dance", "hi-nrg", "big room", "new rave", "electroclash", "ebm", "witch house", "dub techno", "hyperpop", "phonk", "drift phonk"), bpm_min=124.0),
+    MoodBucket("hiphop", "🎤 Hip-Hop / Rap & Trap", "Bity, rap, trap i miejski groove", ("hip-hop", "hip hop", "rap", "trap", "drill", "grime", "boom bap", "rap/hip hop", "emo rap", "west coast hip-hop", "norweski hip-hop", "francuski rap", "niemiecki hip-hop")),
+    MoodBucket("rock", "🎸 Rock / Alternatywa & Indie", "Gitary, alternatywa, indie rock, punk i post-punk", ("rock", "indie", "alternative", "punk", "grunge", "post-punk", "hard rock", "classic rock", "indie rock", "emo", "garage", "britpop", "rock alternatywny", "rock klasyczny", "rock progresywny", "rock psychodeliczny", "post-grunge", "post-rock", "garage rock", "gotycki rock", "cold wave", "darkwave", "nowa fala", "art rock", "yacht rock", "soft rock", "glam rock", "pop punk", "skate punk", "hardcore punk", "riot grrrl", "queercore", "midwest emo", "lofi indie", "jangle pop", "folk rock", "celtycki rock")),
+    MoodBucket("groove", "🎷 Soul / R&B / Funk & Jazz", "Ciepły groove, soul, funk, jazz i współczesne R&B", ("soul", "r&b", "rnb", "funk", "disco", "jazz", "neo-soul", "blues", "motown", "klasyczny soul", "retro soul", "philly soul", "northern soul", "quiet storm", "nu jazz", "electro swing", "swing", "afrobeats", "afrobeat", "afro r&b", "afro soul", "reggae", "roots reggae", "dub", "ska")),
+    MoodBucket("pop", "🎹 Pop & Lekkie Brzmienia", "Wpadające w ucho melodie, synth-pop, indie pop i mainstream", ("pop", "synthpop", "electropop", "indie pop", "dance pop", "international pop", "art pop", "barokowy pop", "bedroom pop", "autorski pop", "soft pop", "power pop", "europop", "szwedzki pop", "norweski pop", "fiński pop", "francuski pop", "francuski indie pop", "latynoski pop", "nederpop")),
     MoodBucket("retro", "🕰️ Klasyki & Retro (<2005)", "Starsze kawałki i ponadczasowe klasyki sprzed 2005 roku", ("80s", "90s", "70s", "60s", "oldies", "classic")),
 )
 
 VIBE_BUCKETS: tuple[MoodBucket, ...] = (
-    MoodBucket("late_night_chill", "🌙 Późna noc / Chill & Melancholia", "Spokojne, nocne i klimatyczne kawałki niezależnie od gatunku (wolniejsze tempo, chill, akustyka, R&B)", ("mood_chill", "ambient", "chill", "chillout", "lo-fi", "lofi", "downtempo", "trip-hop", "sleep", "study", "melancholic", "sad", "dream pop", "shoegaze", "chillwave", "singer-songwriter", "singer/songwriter", "singer & songwriter", "folk", "indie folk", "acoustic", "neo-soul", "soul", "r&b", "rnb", "jazz"), bpm_max=104.0),
-    MoodBucket("high_energy", "⚡ Adrenalina / 130+ BPM & Trening", "Szybkie, pompujące utwory: elektronika, trap, dnb, techno, energetyczny pop i mocne uderzenie", ("mood_hype", "techno", "house", "edm", "trance", "drum and bass", "dnb", "dubstep", "hardstyle", "club", "gym", "workout", "party", "trap", "drill", "electronic", "electro", "dance"), bpm_min=130.0),
-    MoodBucket("dark_villain", "😈 Mrok / Villain Arc & Ciężki Klimat", "Mroczne, intensywne i zbuntowane brzmienia: metal, post-punk, grunge, phonk, darkwave, ciężki rap", ("metal", "heavy metal", "death metal", "black metal", "thrash", "metalcore", "deathcore", "nu metal", "industrial", "post-punk", "punk", "grunge", "emo", "darkwave", "phonk", "grime", "hardcore", "hard rock")),
-    MoodBucket("night_drive_groove", "🌆 Miejski Groove / Flow & Nocna Jazda", "Średnie tempo, dobry bit i płynący groove na spacer, do auta albo w trasę", ("hip-hop", "hip hop", "rap", "rap/hip hop", "boom bap", "funk", "synthwave", "deep house", "city pop", "neo-soul", "r&b", "rnb", "soul")),
-    MoodBucket("serotonin_boost", "☀️ Serotonina / Lekki Vibe & Taniec", "Melodijne, wpadające w ucho i podnoszące energię brzmienia pop, indie pop i disco", ("pop", "synthpop", "electropop", "indie pop", "dance pop", "disco", "k-pop", "kpop", "international pop")),
-    MoodBucket("indie_guitars", "🎸 Gitary / Alternatywa & Indie", "Gitarowa alternatywa, indie rock, britpop i klasyczny rock", ("rock", "indie", "alternative", "indie rock", "classic rock", "garage", "britpop")),
-    MoodBucket("shibuya_jpop", "🇯🇵 Shibuya / J-Pop & Anime", "Japońskie brzmienia: J-Pop, J-Rock, Anime, City Pop i muzyka z Japonii", ("japanese", "j-pop", "jpop", "j-rock", "jrock", "anime", "vocaloid", "city pop", "shibuya-kei", "asian music", "asian", "kayokyoku", "enka", "visual kei")),
+    MoodBucket("late_night_chill", "🌙 Późna noc / Chill & Melancholia", "Spokojne, nocne i klimatyczne kawałki niezależnie od gatunku", ("mood_chill", "ambient", "chill", "chillout", "lo-fi", "lofi", "downtempo", "trip-hop", "trip hop", "chillstep", "sleep", "study", "melancholic", "sad", "dream pop", "shoegaze", "chillwave", "slowcore", "new age", "singer-songwriter", "singer/songwriter", "singer & songwriter", "folk", "indie folk", "acoustic", "neo-soul", "soul", "r&b", "rnb", "jazz", "quiet storm", "bedroom pop", "lofi indie"), bpm_max=104.0),
+    MoodBucket("high_energy", "⚡ Adrenalina / 130+ BPM & Trening", "Szybkie, pompujące utwory: elektronika, trap, dnb, techno i mocne uderzenie", ("mood_hype", "techno", "house", "edm", "trance", "drum and bass", "dnb", "dubstep", "hardstyle", "club", "gym", "workout", "party", "trap", "drill", "electronic", "electro", "dance", "big room", "eurodance", "hi-nrg", "new rave", "hyperpop"), bpm_min=130.0),
+    MoodBucket("dark_villain", "😈 Mrok / Villain Arc & Ciężki Klimat", "Mroczne, intensywne i zbuntowane brzmienia: metal, post-punk, darkwave, phonk, ciężki rap", ("metal", "heavy metal", "death metal", "black metal", "thrash", "metalcore", "deathcore", "nu metal", "industrial", "post-punk", "punk", "grunge", "emo", "darkwave", "cold wave", "deathrock", "gotycki rock", "gotycki metal", "gotyk południowy", "witch house", "ebm", "phonk", "drift phonk", "grime", "hardcore", "hard rock", "metal alternatywny", "metal symfoniczny", "średniowieczny metal", "neofolk", "trap metal")),
+    MoodBucket("night_drive_groove", "🌆 Miejski Groove / Flow & Nocna Jazda", "Średnie tempo, dobry bit i płynący groove na spacer, do auta albo w trasę", ("hip-hop", "hip hop", "rap", "rap/hip hop", "boom bap", "west coast hip-hop", "norweski hip-hop", "francuski rap", "niemiecki hip-hop", "synthwave", "vaporwave", "deep house", "organic house", "city pop", "r&b", "rnb")),
+    MoodBucket("serotonin_boost", "☀️ Serotonina / Lekki Vibe & Taniec", "Melodijne, wpadające w ucho i podnoszące energię brzmienia pop, indie pop i disco", ("pop", "synthpop", "electropop", "indie pop", "dance pop", "disco", "k-pop", "kpop", "international pop", "art pop", "barokowy pop", "autorski pop", "soft pop", "szwedzki pop", "norweski pop", "francuski pop", "nederpop")),
+    MoodBucket("dance_club_disco", "🕺 Parkiet / House, Dance & Disco", "Taneczny puls, club, nu-disco, italo disco i parkietowe bity", ("house", "deep house", "tropical house", "dance", "disco", "nu-disco", "italo disco", "italo dance", "club", "electropop", "eurodance", "electroclash", "dance alternatywny"), bpm_min=114.0),
+    MoodBucket("acoustic_daylight", "☕ Akustycznie / Indie Folk & Spokój", "Ciepłe gitary akustyczne, folk, celtyckie brzmienia i singer-songwriter na dzień", ("singer-songwriter", "singer/songwriter", "singer & songwriter", "wokaliści i autorzy piosenek", "akustyczny pop", "folk", "indie folk", "tradycyjny folk", "folk-pop", "anti-folk", "acoustic", "americana", "country", "klasyki country", "chanson", "unplugged", "muzyka celtycka", "średniowiecze", "bluegrass", "szanty")),
+    MoodBucket("soul_funk_jazz", "🎷 Soul / Funk & Jazz Groove", "Ciepły groove, jazzowe akordy, neo-soul, funk i reggae/dub", ("soul", "klasyczny soul", "retro soul", "philly soul", "northern soul", "neo-soul", "funk", "jazz", "nu jazz", "blues", "motown", "bossa nova", "electro swing", "swing", "reggae", "roots reggae", "dub", "ska", "afrobeats", "afrobeat")),
+    MoodBucket("indie_guitars", "🎸 Gitary / Alternatywa & Indie", "Gitarowa alternatywa, indie rock, britpop, grunge i klasyczny rock", ("rock", "indie", "alternative", "indie rock", "classic rock", "garage", "garage rock", "britpop", "rock alternatywny", "rock klasyczny", "rock progresywny", "rock psychodeliczny", "post-grunge", "art rock", "yacht rock", "soft rock", "jangle pop", "riot grrrl", "pop punk", "folk rock", "celtycki rock")),
+    MoodBucket("shibuya_jpop", "🇯🇵 Shibuya / J-Pop & Anime", "Japońskie brzmienia: J-Pop, J-Rock, Anime, City Pop i muzyka z Japonii", ("japanese", "j-pop", "jpop", "j-rock", "jrock", "anime", "vocaloid", "city pop", "shibuya-kei", "asian music", "asian", "kayokyoku", "kayōkyoku", "enka", "visual kei", "japońskie", "japońskie indie", "japoński", "tajski hip-hop", "tajski pop", "tajski trap", "t-pop", "luk thung", "tajwański pop")),
     MoodBucket("polish_vibe", "🇵🇱 Polski Klimat", "Polska muzyka znad Wisły — bezsenne spacery, rap, alternatywa i pop", ("polish", "polski", "polskie", "polska", "pl", "polish rap", "polish hip-hop", "polish rock")),
-    MoodBucket("classical_ost", "🎻 Klasyka, Film & Gry (OST)", "Muzyka klasyczna, orkiestrowa oraz ścieżki dźwiękowe z filmów i gier", ("classical", "orchestral", "symphony", "opera", "baroque", "neoclassical", "contemporary classical", "modern classical", "chamber music", "soundtrack", "soundtracks", "films/games", "films", "games", "video game", "video game music", "vgm", "score", "cinematic", "ost", "anime ost", "film score")),
+    MoodBucket("classical", "🎻 Klasyka & Orkiestra", "Muzyka klasyczna, orkiestrowa, neoklasyka i fortepian", ("classical", "orchestral", "symphony", "opera", "baroque", "neoclassical", "contemporary classical", "modern classical", "chamber music", "solo piano", "muzyka klasyczna", "współczesna muzyka klasyczna", "neoklasycyzm", "minimalizm", "crossover muzyki klasycznej")),
+    MoodBucket("game_ost", "🎮 OST z Gier & Filmów", "Ścieżki dźwiękowe z gier i filmów (muzyka z anime trafia do japońskich)", ("soundtrack", "soundtracks", "films/games", "films", "games", "video game", "video game music", "vgm", "score", "cinematic", "ost", "film score", "game music", "ścieżka dźwiękowa", "ścieżki dźwiękowe")),
     MoodBucket("retro_nostalgia", "🕰️ Nostalgia & Retro (<2005)", "Ponadczasowe starsze kawałki sprzed 2005 roku", ("80s", "90s", "70s", "60s", "oldies", "classic")),
 )
 
@@ -207,8 +255,10 @@ def is_track_excluded(track: dict, patterns: list[re.Pattern[str]], tokens: list
         *(t.strip().lower() for t in (track.get("artist_tags") or [])),
         *(t.strip().lower() for t in (track.get("track_tags") or [])),
         (track.get("deezer_genre") or "").strip().lower(),
-        *(t for t in toks if not t.startswith(("era_", "tempo_", "artist:", "mood_"))),
+        *(t for t in toks if not t.startswith(_NON_STYLE_PREFIXES)),
     ]
+    if "anime" in toks:  # OST z anime liczy się jako japońskie, nie jako klasyka/OST
+        haystack_parts = [p for p in haystack_parts if p not in _OST_CLASSICAL_TOKENS]
     haystack = " | ".join(p for p in haystack_parts if p)
     return bool(haystack) and any(pat.search(haystack) for pat in patterns)
 
@@ -219,12 +269,14 @@ def filter_excluded_tracks(
     exclude_keywords: list[str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     patterns = build_exclusion_patterns(exclude_presets, exclude_keywords)
-    if not patterns:
+    drop_explicit = "explicit" in {str(k).strip().lower() for k in (exclude_presets or [])}
+    if not patterns and not drop_explicit:
         return tracks, []
     kept: list[dict] = []
     excluded: list[dict] = []
     for t in tracks:
-        (excluded if is_track_excluded(t, patterns) else kept).append(t)
+        is_out = (drop_explicit and bool(t.get("ex_explicit"))) or (bool(patterns) and is_track_excluded(t, patterns))
+        (excluded if is_out else kept).append(t)
     return kept, excluded
 
 
@@ -304,11 +356,116 @@ def _dedupe_tracks(tracks: list[dict]) -> list[dict]:
     return list(seen.values())
 
 
+# Wytwórnia płytowa mówi sporo o stylu (np. Nuclear Blast = metal). Fragment nazwy -> tokeny.
+_LABEL_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("nuclear blast", "century media", "metal blade", "season of mist", "napalm records", "earache",
+      "relapse records", "prosthetic", "sumerian", "spinefarm", "roadrunner", "candlelight", "peaceville",
+      "osmose", "svart records", "afm records", "frontiers"), ("metal",)),
+    (("aniplex", "lantis", "pony canyon", "flying dog", "sacra music", "king amusement",
+      "avex", "victor entertainment", "toy's factory", "nippon columbia", "universal music japan",
+      "warner music japan", "sony music entertainment (japan)", "sony music labels inc", "ariola japan",
+      "emi records japan", "geneon", "bandai namco", "kadokawa", "starchild", "up-front", "stardust"), ("japanese",)),
+    (("deutsche grammophon", "decca classics", "sony classical", "harmonia mundi", "erased tapes",
+      "hyperion", "chandos", "naxos", "warner classics", "universal music classics", "bis records",
+      "naïve", "alpha classics", "pentatone"), ("classical",)),
+    (("milan records", "waxwork", "lakeshore records", "varèse sarabande", "varese sarabande",
+      "sumthing else", "walt disney records", "mondo", "invada records", "sony classical soundtrack",
+      "silva screen", "backlot music"), ("soundtrack",)),
+    (("kayax", "agora", "mystic production", "sp records", "universal music polska", "magic records",
+      "warner music poland", "sony music entertainment poland", "pomaton", "karrot kommando", "asfalt records",
+      "szpalerowe"), ("polish",)),
+    (("mad decent", "monstercat", "ninja tune", "warp records", "anjunabeats", "armada music", "spinnin",
+      "ultra records", "ministry of sound", "defected", "toolroom", "kompakt", "drumcode"), ("electronic",)),
+)
+
+
+def _audio_and_label_tokens(track: dict) -> list[str]:
+    """Tokeny z danych Exportify: cechy audio, wytwórnia, popularność. Wszystko opcjonalne."""
+    out: list[str] = []
+
+    def f(key: str) -> float | None:
+        v = track.get(key)
+        try:
+            return None if v is None else float(v)
+        except (TypeError, ValueError):
+            return None
+
+    acoustic, instr, speech = f("af_acousticness"), f("af_instrumentalness"), f("af_speechiness")
+    dance, live, loud = f("af_danceability"), f("af_liveness"), f("af_loudness")
+    energy = f("af_energy")
+    mode, popularity = track.get("af_mode"), f("ex_popularity")
+
+    if acoustic is not None and acoustic >= 0.75:
+        out.append("acoustic")
+    if instr is not None and instr >= 0.6:
+        out.append("instrumental")
+    # nuty bez wokalu, w pełni akustyczne, spokojne i ciche — to klasyka/neoklasyka, a nie lo-fi
+    if (
+        instr is not None and instr >= 0.7 and acoustic is not None and acoustic >= 0.85
+        and (energy is None or energy < 0.5) and (loud is None or loud < -14)
+    ):
+        out.append("classical")
+    if speech is not None and speech >= 0.3:
+        out.append("rap")  # dużo mówionego/rapowanego słowa; sam gatunek artysty bywa mylący
+    if dance is not None:
+        out.append("feat_dance_high" if dance >= 0.7 else ("feat_dance_low" if dance < 0.35 else "feat_dance_mid"))
+    if loud is not None:
+        out.append("feat_loud_high" if loud >= -6 else ("feat_loud_low" if loud < -16 else "feat_loud_mid"))
+    if live is not None and live >= 0.8:
+        out.append("feat_live")
+    if mode in (0, 1):
+        out.append("feat_minor" if int(mode) == 0 else "feat_major")
+    if popularity is not None:
+        out.append("feat_niche" if popularity < 20 else ("feat_hit" if popularity >= 70 else "feat_mid_pop"))
+    if track.get("ex_explicit"):
+        out.append("feat_explicit")
+    ts = track.get("af_time_signature")
+    if ts in (3, 5, 6, 7):
+        out.append(f"feat_meter_{int(ts)}")
+
+    label = str(track.get("ex_label") or "").strip().lower()
+    if label:
+        for needles, tokens in _LABEL_HINTS:
+            if any(n in label for n in needles):
+                out.extend(tokens)
+                break
+    return out
+
+
+def _audio_adjustment(bucket_key: str, track: dict) -> float:
+    """Korekta kubełka na podstawie cech audio (taneczność, akustyczność, mowa)."""
+    def f(key: str) -> float | None:
+        v = track.get(key)
+        try:
+            return None if v is None else float(v)
+        except (TypeError, ValueError):
+            return None
+
+    dance, acoustic, speech = f("af_danceability"), f("af_acousticness"), f("af_speechiness")
+    adj = 0.0
+    if bucket_key in ("dance_club_disco", "serotonin_boost", "electronic", "high_energy", "pop") and dance is not None:
+        if dance >= 0.7:
+            adj += 1.5
+        elif dance < 0.35:
+            adj -= 1.5
+    if bucket_key in ("singer_songwriter", "acoustic_daylight", "late_night_chill", "chill") and acoustic is not None:
+        if acoustic >= 0.6:
+            adj += 1.5
+        elif acoustic < 0.08 and bucket_key in ("singer_songwriter", "acoustic_daylight"):
+            adj -= 1.5
+    if bucket_key in ("hiphop", "night_drive_groove") and speech is not None and speech >= 0.25:
+        adj += 2.0
+    return adj
+
+
 def _extract_track_tokens(track: dict) -> list[str]:
     tokens: list[str] = []
     genres = list(track.get("artist_genres") or [])
-    if track.get("deezer_genre"):
-        genres.append(track["deezer_genre"])
+    # Gatunek albumu dokładamy tylko, gdy niesie nową informację — inaczej ten sam gatunek
+    # (artysta + album) liczyłby się podwójnie i zawyżał punkty kubełka.
+    album_genre = (track.get("deezer_genre") or "").strip()
+    if album_genre and album_genre.lower() not in {g.strip().lower() for g in genres}:
+        genres.append(album_genre)
     for g in genres:
         gl = g.strip().lower()
         if gl:
@@ -356,19 +513,111 @@ def _extract_track_tokens(track: dict) -> list[str]:
         tokens.extend(["soundtrack", "soundtrack"])
     if artist and any(comp in artist for comp in _CLASSICAL_COMPOSERS):
         tokens.extend(["classical", "classical"])
+    if artist and any(comp in artist for comp in _OST_COMPOSERS):
+        tokens.extend(["soundtrack", "soundtrack"])
     if _CHILL_TITLE_RE.search(title_album):
         tokens.append("mood_chill")
     if _HYPE_TITLE_RE.search(title_album):
         tokens.append("mood_hype")
 
-    return tokens
+    # Nastrój na poziomie utworu (ocena LLM z cache albo heurystyki) — dla trybu auto/TF-IDF
+    mood = estimate_mood(track)
+    if mood.valence is not None:
+        if mood.valence <= 0.4:
+            tokens.extend(["mood_sad", "mood_sad"])
+        elif mood.valence >= 0.65:
+            tokens.extend(["mood_happy", "mood_happy"])
+    for mood_tag in track.get("mood_tags") or []:
+        tokens.append(f"mood_{mood_tag}")
+
+    tokens.extend(_audio_and_label_tokens(track))
+
+    return _route_anime_ost(tokens, artist)
+
+
+_OST_CLASSICAL_TOKENS: frozenset[str] = frozenset(
+    kw for b in MOOD_BUCKETS if b.key in ("classical", "game_ost") for kw in b.keywords
+) | {"anime ost", "anime soundtrack"}
+
+
+def _route_anime_ost(tokens: list[str], artist: str) -> list[str]:
+    """Muzyka z anime (OST, openingi, kompozytorzy anime) ma lądować tylko w japońskich.
+
+    Gdy utwór jest oznaczony jako anime albo napisał go kompozytor anime, usuwamy sygnały
+    „klasyka/OST" i dokładamy sygnały „japanese" — wtedy nie wygra kubełek OST ani klasyki."""
+    is_anime = any("anime" in t for t in tokens if not t.startswith(("artist:", "mood_"))) or (
+        bool(artist) and any(c in artist for c in _ANIME_COMPOSERS)
+    )
+    if not is_anime:
+        return tokens
+    kept = [t for t in tokens if t not in _OST_CLASSICAL_TOKENS]
+    kept.extend(["japanese", "japanese", "japanese", "anime"])
+    return kept
 
 
 def _has_style_tokens(tokens: list[str]) -> bool:
-    return any(not t.startswith(("era_", "tempo_", "artist:", "mood_")) for t in tokens)
+    return any(not t.startswith(_NON_STYLE_PREFIXES) for t in tokens)
 
 
-def _score_mood_bucket(track: dict, tokens: list[str], bucket: MoodBucket, vibe_mode: bool = False) -> float:
+# Rola kubełka względem nastroju utworu. Gatunek artysty mówi tylko „jaki to wykonawca",
+# a nie „jaki jest ten utwór" — stąd korekta oparta na valence/energy konkretnego utworu.
+_MOOD_ROLE: dict[str, str] = {
+    "serotonin_boost": "light",
+    "pop": "light",
+    "late_night_chill": "calm",
+    "chill": "calm",
+    "high_energy": "energetic",
+    "electronic": "energetic",
+    "dark_villain": "dark",
+}
+
+
+def _mood_adjustment(bucket_key: str, mood: MoodProfile) -> float:
+    role = _MOOD_ROLE.get(bucket_key)
+    if role is None:
+        return 0.0
+    v, e = mood.valence, mood.energy
+    adj = 0.0
+    if role == "light":  # pogodne, taneczne: smutne i bardzo wolne utwory tu nie pasują
+        if v is not None:
+            if v < 0.35:
+                adj -= 6.0
+            elif v < 0.5:
+                adj -= 2.5
+            elif v >= 0.65:
+                adj += 2.0
+        if e is not None and e < 0.35:
+            adj -= 2.0
+    elif role == "calm":  # nocny chill i melancholia: smutne i spokojne utwory pasują
+        if v is not None:
+            if v < 0.4:
+                adj += 4.0
+            elif v < 0.5:
+                adj += 1.0
+        if e is not None:
+            if e < 0.35:
+                adj += 2.0
+            elif e > 0.7:
+                adj -= 2.0
+    elif role == "energetic":
+        if e is not None:
+            if e >= 0.7:
+                adj += 2.0
+            elif e < 0.4:
+                adj -= 3.0
+    elif role == "dark":  # mrocznie i intensywnie
+        if v is not None and v < 0.35 and (e is None or e >= 0.55):
+            adj += 3.0
+    return adj
+
+
+def _score_mood_bucket(
+    track: dict,
+    tokens: list[str],
+    bucket: MoodBucket,
+    vibe_mode: bool = False,
+    mood: MoodProfile | None = None,
+) -> float:
     score = 0.0
     token_counts = Counter(tokens)
     joined = " | ".join(token_counts.keys())
@@ -395,6 +644,9 @@ def _score_mood_bucket(track: dict, tokens: list[str], bucket: MoodBucket, vibe_
     year = track.get("release_year")
     if bucket.key in ("retro", "retro_nostalgia") and year and year < 2005:
         score += 2.2
+    if mood is not None:
+        score += _mood_adjustment(bucket.key, mood)
+    score += _audio_adjustment(bucket.key, track)
     return score
 
 
@@ -431,7 +683,7 @@ def _kmeans_tfidf(
         vec: dict[str, float] = {}
         norm_sq = 0.0
         for tok, cnt in tf.items():
-            mult = 0.25 if (has_style and tok.startswith(("era_", "tempo_"))) else 1.0
+            mult = 0.25 if (has_style and tok.startswith(("era_", "tempo_", "feat_"))) else 1.0
             w = (1.0 + math.log(cnt)) * idf.get(tok, 1.0) * mult
             vec[tok] = w
             norm_sq += w * w
@@ -552,7 +804,59 @@ def _apply_size_limits(
     return parts
 
 
+_ALL_BUCKET_KEYS: frozenset[str] = frozenset(b.key for b in MOOD_BUCKETS + VIBE_BUCKETS)
+_PART_SUFFIX_RE = re.compile(r"-p\d+$")
+
+
+def bucket_key_of(cluster_id: str) -> str | None:
+    """Klucz kubełka nastroju dla id grupy (bez sufiksu „-p2"); None dla grup auto/„różne"."""
+    base = _PART_SUFFIX_RE.sub("", cluster_id)
+    return base if base in _ALL_BUCKET_KEYS else None
+
+
+def _separate_same_artist(tracks: list[dict]) -> list[dict]:
+    """Rozsuwa sąsiadujące utwory tego samego artysty, o ile da się to zrobić w pobliżu."""
+    out = list(tracks)
+
+    def artist(t: dict) -> str:
+        return (t.get("primary_artist") or "").lower()
+
+    for i in range(1, len(out)):
+        if artist(out[i]) != artist(out[i - 1]):
+            continue
+        for j in range(i + 1, min(len(out), i + 12)):
+            if artist(out[j]) != artist(out[i - 1]):
+                out[i], out[j] = out[j], out[i]
+                break
+    return out
+
+
+def _flow_order(tracks: list[dict]) -> list[dict]:
+    """Układa utwory „falą": od spokojniejszych, przez szczyt energii, do wyciszenia na końcu.
+
+    Gdy żaden utwór nie ma oceny energii, kolejność zostaje bez zmian."""
+    if len(tracks) < 4:
+        return tracks
+    energies = [estimate_mood(t).energy for t in tracks]
+    if all(e is None for e in energies):
+        return tracks
+    ranked = sorted(range(len(tracks)), key=lambda i: (0.5 if energies[i] is None else energies[i], i))
+    rising = ranked[0::2]
+    falling = ranked[1::2][::-1]
+    return _separate_same_artist([tracks[i] for i in rising + falling])
+
+
+def _avg_field(tracks: list[dict], key: str, ndigits: int) -> float | int | None:
+    vals = [float(t[key]) for t in tracks if t.get(key) is not None]
+    if not vals:
+        return None
+    avg = sum(vals) / len(vals)
+    return round(avg) if ndigits == 0 else round(avg, ndigits)
+
+
 def _summarize_cluster(cluster_id: str, title: str, description: str, tracks: list[dict]) -> dict:
+    tracks = _flow_order(tracks)
+    moods = [estimate_mood(t) for t in tracks]
     tag_counter: Counter[str] = Counter()
     artist_counter: Counter[str] = Counter()
     bpms: list[float] = []
@@ -571,6 +875,7 @@ def _summarize_cluster(cluster_id: str, title: str, description: str, tracks: li
 
     return {
         "cluster_id": cluster_id,
+        "bucket_key": bucket_key_of(cluster_id),
         "title": title,
         "description": description,
         "track_count": len(tracks),
@@ -580,6 +885,9 @@ def _summarize_cluster(cluster_id: str, title: str, description: str, tracks: li
         "bpm_min": round(min(bpms)) if bpms else None,
         "bpm_max": round(max(bpms)) if bpms else None,
         "bpm_avg": round(sum(bpms) / len(bpms)) if bpms else None,
+        "popularity_avg": _avg_field(tracks, "ex_popularity", 0),
+        "danceability_avg": _avg_field(tracks, "af_danceability", 2),
+        "acousticness_avg": _avg_field(tracks, "af_acousticness", 2),
         "year_min": min(years) if years else None,
         "year_max": max(years) if years else None,
         "tracks": [
@@ -597,8 +905,13 @@ def _summarize_cluster(cluster_id: str, title: str, description: str, tracks: li
                 "preview_url": t.get("preview_url"),
                 "tags": (t.get("artist_tags") or t.get("artist_genres") or [])[:4],
                 "source_playlists": t.get("source_playlists", []),
+                "valence": None if m.valence is None else round(m.valence, 2),
+                "energy": None if m.energy is None else round(m.energy, 2),
+                "mood_source": m.source,
+                "mood_tags": (t.get("mood_tags") or [])[:3],
+                "popularity": t.get("ex_popularity"),
             }
-            for t in tracks
+            for t, m in zip(tracks, moods)
         ],
     }
 
@@ -653,8 +966,12 @@ def cluster_tracks(
     max_tracks: int | None = None,
     max_duration_minutes: int | None = None,
     limit_mode: str = "split",
+    bans: dict[str, set[str]] | None = None,
 ) -> dict:
-    """Cluster deduplicated tracks by vibes, genres, or auto TF-IDF."""
+    """Cluster deduplicated tracks by vibes, genres, or auto TF-IDF.
+
+    bans: track_id -> grupy (klucze kubełków), do których użytkownik ręcznie uznał utwór za niepasujący.
+    Dotyczy trybów „moods" i „vibes"; w trybie auto id grup nie są stabilne, więc poprawki nie działają."""
     duplicates_report = find_duplicates(raw_tracks)
     deduped_tracks = _dedupe_tracks(raw_tracks)
     tracks, excluded_tracks = filter_excluded_tracks(deduped_tracks, exclude_presets, exclude_keywords)
@@ -726,9 +1043,19 @@ def cluster_tracks(
         misc_untagged: list[dict] = []
 
         for t, toks in zip(tracks, token_lists):
-            scores = sorted(((b.key, _score_mood_bucket(t, toks, b, vibe_mode=is_vibe_mode)) for b in active_buckets), key=lambda x: x[1], reverse=True)
-            best_key, best_score = scores[0]
-            if best_score >= 2.0:
+            mood = estimate_mood(t)
+            banned = (bans or {}).get(t["id"]) or set()
+            scores = sorted(
+                (
+                    (b.key, _score_mood_bucket(t, toks, b, vibe_mode=is_vibe_mode, mood=mood))
+                    for b in active_buckets
+                    if b.key not in banned
+                ),
+                key=lambda x: x[1],
+                reverse=True,
+            )
+            best_key, best_score = scores[0] if scores else (None, 0.0)
+            if best_key is not None and best_score >= 2.0:
                 buckets_scored[best_key].append((best_score, t))
                 if allow_overlap:
                     extra = 0
@@ -781,4 +1108,162 @@ def cluster_tracks(
 
     clusters.sort(key=lambda c: c["track_count"], reverse=True)
     base_meta["skipped_small_count"] = len(skipped_small_ids)
+    return {"clusters": clusters, **base_meta}
+
+
+def build_mood_micro_groups(tracks: list[dict], max_groups: int = 28) -> tuple[list[dict], dict[str, list[dict]]]:
+    """Grupuje utwory lokalnie w 15-28 drobnych mikro-nastrojów pod otwarte grupowanie AI."""
+    buckets: dict[tuple[str, str, str, str], list[dict]] = defaultdict(list)
+    for t in tracks:
+        toks = _extract_track_tokens(t)
+        m = estimate_mood(t)
+
+        if "japanese" in toks or "anime" in toks:
+            lang = "japanese"
+        elif "polish" in toks:
+            lang = "polish"
+        else:
+            lang = "global"
+
+        v_band = "sad" if (m.valence is not None and m.valence < 0.38) else ("happy" if (m.valence is not None and m.valence >= 0.65) else "midval")
+        e_band = "calm" if (m.energy is not None and m.energy < 0.42) else ("intense" if (m.energy is not None and m.energy >= 0.68) else "mideng")
+
+        style = "other"
+        for cand in ("metal", "classical", "soundtrack", "electronic", "techno", "house", "hip-hop", "rap", "trap", "rock", "indie", "pop", "r&b", "soul", "jazz", "folk", "acoustic"):
+            if any(cand in tok for tok in toks if not tok.startswith(_NON_STYLE_PREFIXES)):
+                style = cand
+                break
+
+        buckets[(lang, style, v_band, e_band)].append(t)
+
+    # Łączymy zbyt małe mikro-grupki (< 6 utworów) po (lang, style, v_band)
+    merged: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
+    final_buckets: list[tuple[tuple[str, ...], list[dict]]] = []
+    for key, grp in buckets.items():
+        if len(grp) < 6:
+            merged[(key[0], key[1], key[2])].extend(grp)
+        else:
+            final_buckets.append((key, grp))
+    for m_key, m_grp in merged.items():
+        final_buckets.append((m_key, m_grp))
+
+    final_buckets.sort(key=lambda x: len(x[1]), reverse=True)
+    if len(final_buckets) > max_groups:
+        keep = final_buckets[: max_groups - 1]
+        tail = [t for _, grp in final_buckets[max_groups - 1 :] for t in grp]
+        keep.append((("mixed", "various", "mixed"), tail))
+        final_buckets = keep
+
+    summaries: list[dict] = []
+    id_to_tracks: dict[str, list[dict]] = {}
+    for idx, (key, grp) in enumerate(final_buckets):
+        mid = f"mg_{idx}"
+        id_to_tracks[mid] = grp
+        bpms = [float(t["bpm"]) for t in grp if t.get("bpm") and t["bpm"] > 0]
+        m_tags = Counter(mt for t in grp for mt in (t.get("mood_tags") or []))
+        genres = Counter(g.lower() for t in grp for g in (t.get("artist_genres") or []))
+        artists = Counter(t["primary_artist"] for t in grp)
+        summaries.append({
+            "id": mid,
+            "count": len(grp),
+            "vibe_key": " / ".join(key),
+            "mood_tags": [x for x, _ in m_tags.most_common(4)],
+            "genres": [x for x, _ in genres.most_common(3)],
+            "artists": [x for x, _ in artists.most_common(4)],
+            "sample_tracks": [f"{t['name']} — {t['primary_artist']}" for t in grp[:4]],
+            "bpm_avg": round(sum(bpms) / len(bpms)) if bpms else None,
+            "avg_valence": _avg_field(
+                [{"v": m.valence} for m in (estimate_mood(t) for t in grp)], "v", 2
+            ),
+            "danceability_avg": _avg_field(grp, "af_danceability", 2),
+            "acousticness_avg": _avg_field(grp, "af_acousticness", 2),
+            "popularity_avg": _avg_field(grp, "ex_popularity", 0),
+        })
+    return summaries, id_to_tracks
+
+
+def assemble_ai_clusters(
+    raw_tracks: list[dict],
+    ai_plan: list[dict],
+    id_to_tracks: dict[str, list[dict]],
+    min_cluster_size: int = 30,
+    exclude_presets: list[str] | None = None,
+    exclude_keywords: list[str] | None = None,
+    max_tracks: int | None = None,
+    max_duration_minutes: int | None = None,
+    limit_mode: str = "split",
+    allow_overlap: bool = True,
+) -> dict:
+    """Składa wynik clusteringu z otwartego planu playlist zwróconego przez AI.
+
+    Plan to lista {title, description, micro_ids}. Playlisty, które w >= 65% pokrywają się z już
+    zbudowaną, są scalane (inaczej wychodziłyby bliźniacze playlisty). Mikro-grupy, których AI nie
+    przydzieliło nigdzie, trafiają do „Inne klimaty"."""
+    duplicates_report = find_duplicates(raw_tracks)
+    deduped_tracks = _dedupe_tracks(raw_tracks)
+    tracks, excluded_tracks = filter_excluded_tracks(deduped_tracks, exclude_presets, exclude_keywords)
+
+    base_meta = {
+        "duplicates": duplicates_report,
+        "total_unique_tracks": len(deduped_tracks),
+        "filtered_tracks_count": len(tracks),
+        "excluded_count": len(excluded_tracks),
+        "skipped_small_count": 0,
+        "available_tags": collect_available_tags(deduped_tracks),
+        "excluded_tracks": [
+            {"id": t["id"], "name": t["name"], "primary_artist": t["primary_artist"], "tags": (t.get("artist_tags") or t.get("artist_genres") or [])[:4]}
+            for t in excluded_tracks[:150]
+        ],
+    }
+
+    # 1) plan AI -> grupy utworów (z łączeniem bliźniaczych)
+    resolved: list[tuple[dict, dict[str, dict]]] = []
+    used_micro: set[str] = set()
+    for plan in ai_plan:
+        grp: dict[str, dict] = {}
+        for mid in plan.get("micro_ids") or []:
+            if mid not in id_to_tracks or (not allow_overlap and mid in used_micro):
+                continue
+            used_micro.add(mid)
+            for t in id_to_tracks[mid]:
+                grp[t["id"]] = t
+        if not grp:
+            continue
+        for _, existing in resolved:
+            overlap = len(grp.keys() & existing.keys()) / max(1, min(len(grp), len(existing)))
+            if overlap >= 0.65:
+                existing.update(grp)
+                break
+        else:
+            resolved.append((plan, grp))
+
+    # 2) grupy -> klastry
+    clusters: list[dict] = []
+    small_pool: list[dict] = []
+    for idx, (plan, grp) in enumerate(resolved):
+        members = list(grp.values())
+        if len(members) < min_cluster_size and len(tracks) >= min_cluster_size * 2:
+            small_pool.extend(members)
+            continue
+        _emit_cluster_with_limits(
+            clusters, f"ai-{idx + 1}", plan["title"], plan.get("description", ""), members,
+            max_tracks, max_duration_minutes, limit_mode, min_cluster_size,
+        )
+
+    # 3) mikro-grupy pominięte przez AI
+    small_pool.extend(t for mid, grp in id_to_tracks.items() if mid not in used_micro for t in grp)
+    small_pool = list({t["id"]: t for t in small_pool}.values())
+
+    skipped_small = 0
+    if small_pool:
+        if len(small_pool) >= min_cluster_size or not clusters:
+            _emit_cluster_with_limits(
+                clusters, "ai-misc", "🎲 Poza schematem / Inne klimaty", "Utwory z drobnych grup spoza głównych playlist",
+                small_pool, max_tracks, max_duration_minutes, limit_mode, min_cluster_size,
+            )
+        else:
+            skipped_small = len(small_pool)
+
+    clusters.sort(key=lambda c: c["track_count"], reverse=True)
+    base_meta["skipped_small_count"] = skipped_small
     return {"clusters": clusters, **base_meta}
