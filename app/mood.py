@@ -249,7 +249,7 @@ def _build_request(
         }
         body: dict = {
             "model": model,
-            "max_tokens": 4096,
+            "max_tokens": 8192,
             "system": system_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
         }
@@ -260,7 +260,7 @@ def _build_request(
         body = {
             "model": model,
             "temperature": temperature,
-            "max_tokens": 4096,
+            "max_tokens": 8192,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -308,14 +308,21 @@ async def _post_chat(
     temperature: float = 0.0,
 ) -> str | None:
     url, headers, body = _build_request(base_url, api_key, model, user_prompt, system_prompt, temperature)
+    last_err = ""
     for attempt in range(3):
         try:
             resp = await client.post(url, headers=headers, json=body)
-        except httpx.HTTPError:
+        except httpx.TimeoutException:
+            last_err = "przekroczono czas oczekiwania na odpowiedź modelu (timeout)"
+            await asyncio.sleep(1.0 * (attempt + 1))
+            continue
+        except httpx.HTTPError as exc:
+            last_err = f"błąd połączenia: {exc}"
             await asyncio.sleep(1.0 * (attempt + 1))
             continue
         status = resp.status_code
         if status in (429, 500, 502, 503, 504, 529):
+            last_err = f"tymczasowy błąd serwera HTTP {status}"
             await asyncio.sleep(2.0 * (attempt + 1))
             continue
         if status in (401, 403):
@@ -328,12 +335,24 @@ async def _post_chat(
                 f"Dostawca odrzucił zapytanie (HTTP {status}){': ' + detail if detail else ''} — sprawdź nazwę modelu i adres API w Ustawieniach."
             )
         if status != 200:
+            last_err = f"nieoczekiwany kod HTTP {status}"
             return None
         try:
             data = resp.json()
         except ValueError:
+            last_err = "odpowiedź serwera nie jest poprawnym JSON-em"
             return None
-        return _extract_text(data) or None
+        if isinstance(data, dict) and data.get("error"):
+            err = data["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise MoodLLMError(f"Błąd dostawcy API: {str(msg or err)[:200]}")
+        text = _extract_text(data)
+        if text:
+            return text
+        last_err = "model zwrócił pustą odpowiedź (być może zużył limit tokenów na reasoning)"
+        return None
+    if last_err:
+        raise MoodLLMError(last_err)
     return None
 
 
@@ -576,6 +595,18 @@ _DYNAMIC_GROUPING_SYSTEM = (
 )
 
 
+_CATCH_ALL_RE = re.compile(
+    r"różnorodn|różne\b|miscell|\bmisc\b|various|eclectic|everything else|assorted|grab bag|mixed bag|"
+    r"catch-?all|nie pasuj|reszta|poza schemat|wszystkiego|odkrywania nowego",
+    re.IGNORECASE,
+)
+
+
+def is_catch_all_playlist(title: str, description: str = "") -> bool:
+    """Czy playlista z planu AI to worek „różne / wszystko, co nie pasuje"?"""
+    return bool(_CATCH_ALL_RE.search(f"{title} {description}"))
+
+
 async def design_dynamic_mood_playlists(
     micro_groups: list[dict],
     existing_playlist_names: list[str],
@@ -586,6 +617,7 @@ async def design_dynamic_mood_playlists(
     model: str = DEFAULT_LLM_MODEL,
     base_url: str = DEFAULT_LLM_BASE_URL,
     client: httpx.AsyncClient | None = None,
+    only_thematic: bool = False,
 ) -> list[dict]:
     """Pyta LLM o otwarty podział mikro-nastrojów na świeże, spójne moodowo playlisty + nazwy."""
     if not api_key or not micro_groups:
@@ -601,8 +633,18 @@ async def design_dynamic_mood_playlists(
         else "Assign each micro-vibe ID to AT MOST ONE playlist."
     )
     user_prompt = (
-        f"Organize these {len(micro_groups)} micro-vibes into {max(4, min(target_count, 14))} distinct, mood-focused playlists.\n"
-        f"{overlap_note} Try to cover all micro-vibes.\n"
+        f"Organize these {len(micro_groups)} micro-vibes into {max(4, min(target_count, 20))} distinct, mood-focused playlists.\n"
+        f"{overlap_note} "
+        + (
+            "Do NOT create a catch-all, 'miscellaneous', 'everything else' or eclectic-mix playlist. "
+            "Every playlist should have a clear, cohesive mood and vibe. "
+            "Assign EVERY coherent micro-vibe to its best-fitting playlist (you may combine compatible styles "
+            "that share the same mood/energy, e.g. indie + alt rock + folk for a chill vibe, or hip-hop + electro for hype). "
+            "Only leave a micro-vibe unassigned if it is labeled 'mixed' or truly clashes with every playlist.\n"
+            if only_thematic
+            else "Try to cover all micro-vibes.\n"
+        )
+        +
         "Existing user playlist names (match their style/humor, do NOT copy them):\n"
         + json.dumps(style_samples, ensure_ascii=False)
         + "\nForbidden titles:\n"
@@ -613,7 +655,7 @@ async def design_dynamic_mood_playlists(
     )
 
     owns_client = client is None
-    c = client or httpx.AsyncClient(timeout=60.0)
+    c = client or httpx.AsyncClient(timeout=120.0)
     try:
         text = await _post_chat(
             c,
@@ -629,16 +671,16 @@ async def design_dynamic_mood_playlists(
             await c.aclose()
 
     if not text:
-        return []
+        raise MoodLLMError("model zwrócił pustą odpowiedź")
     start, end = text.find("["), text.rfind("]")
     if start == -1 or end <= start:
-        return []
+        raise MoodLLMError(f"brak tablicy JSON w odpowiedzi (być może ucięta): {text[:120]!r}")
     try:
         raw = json.loads(text[start : end + 1])
-    except (json.JSONDecodeError, ValueError):
-        return []
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise MoodLLMError(f"niepoprawny/ucięty JSON od modelu ({exc})") from exc
     if not isinstance(raw, list):
-        return []
+        raise MoodLLMError("odpowiedź modelu nie jest listą playlist")
 
     used_titles = set(forbidden)
     out: list[dict] = []
@@ -648,6 +690,8 @@ async def design_dynamic_mood_playlists(
         title = str(entry.get("title") or "").strip().strip('"')[:100]
         if not title or title.lower() in used_titles:
             continue
+        if only_thematic and is_catch_all_playlist(title, str(entry.get("description") or "")):
+            continue  # model i tak zrobił „Różne" — odrzucamy, utwory zostają nieprzydzielone
         mids = [mid for mid in (entry.get("micro_ids") or []) if isinstance(mid, str) and mid in valid_ids]
         mids = list(dict.fromkeys(mids))
         if not mids:
@@ -658,4 +702,6 @@ async def design_dynamic_mood_playlists(
             "description": str(entry.get("description") or "Otwarta playlista moodowa AI").strip()[:240],
             "micro_ids": mids,
         })
+    if not out:
+        raise MoodLLMError(f"wszystkie {len(raw)} propozycje z modelu zostały odfiltrowane (duplikaty nazw, brak poprawnych micro_ids albo catch-all)")
     return out

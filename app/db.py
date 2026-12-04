@@ -108,6 +108,14 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 related_json TEXT,
                 enriched_at REAL
             );
+
+            CREATE TABLE IF NOT EXISTS artist_region (
+                artist_key TEXT PRIMARY KEY,
+                artist_name TEXT NOT NULL,
+                country TEXT NOT NULL,
+                source TEXT,
+                updated_at REAL
+            );
             """
 
         )
@@ -155,6 +163,19 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 PRIMARY KEY (track_id, bucket_key)
             )
             """
+        )
+        # Ręczne przypisania „ten utwór / ten artysta ma trafiać do tej grupy"
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS track_pins (
+                target_type TEXT NOT NULL,
+                target_key TEXT NOT NULL,
+                bucket_key TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY (target_type, target_key)
+            )
+            """
+        
         )
 
 
@@ -482,7 +503,42 @@ def clear_track_bans(db_path: Path = DB_PATH) -> int:
     with get_conn(db_path) as conn:
         cur = conn.execute("DELETE FROM track_feedback")
         return cur.rowcount
+    
+def add_pin(target_type: str, target_key: str, bucket_key: str, db_path: Path = DB_PATH) -> None:
+    norm_type = "artist" if target_type == "artist" else "track"
+    norm_key = target_key.strip().lower() if norm_type == "artist" else target_key.strip()
+    if not norm_key or not bucket_key:
+        return
+    with get_conn(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO track_pins (target_type, target_key, bucket_key, created_at) VALUES (?, ?, ?, ?)",
+            (norm_type, norm_key, bucket_key.strip(), time.time()),
+        )
 
+
+def get_pins(db_path: Path = DB_PATH) -> tuple[dict[str, str], dict[str, str]]:
+    """Zwraca (track_pins, artist_pins): mapowanie id utworu lub nazwy artysty (lower) -> bucket_key."""
+    with get_conn(db_path) as conn:
+        rows = conn.execute("SELECT target_type, target_key, bucket_key FROM track_pins").fetchall()
+    track_pins: dict[str, str] = {}
+    artist_pins: dict[str, str] = {}
+    for r in rows:
+        if r["target_type"] == "artist":
+            artist_pins[r["target_key"]] = r["bucket_key"]
+        else:
+            track_pins[r["target_key"]] = r["bucket_key"]
+    return track_pins, artist_pins
+
+
+def count_pins(db_path: Path = DB_PATH) -> int:
+    with get_conn(db_path) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM track_pins").fetchone()[0])
+
+
+def clear_pins(db_path: Path = DB_PATH) -> int:
+    with get_conn(db_path) as conn:
+        cur = conn.execute("DELETE FROM track_pins")
+        return cur.rowcount
 
 def get_all_known_track_keys(db_path: Path = DB_PATH) -> set[tuple[str, str]]:
     with get_conn(db_path) as conn:
@@ -540,6 +596,36 @@ def save_artist_enrichment(
                 source,
                 time.time(),
             ),
+        )
+
+
+def get_artist_regions(artist_keys, db_path: Path = DB_PATH) -> dict[str, str]:
+    """artist_key (lower/strip) -> kod kraju ISO-2 (lub "??" gdy model nie wiedział)."""
+    keys = list(dict.fromkeys(k for k in artist_keys if k))
+    out: dict[str, str] = {}
+    with get_conn(db_path) as conn:
+        for i in range(0, len(keys), 500):
+            chunk = keys[i : i + 500]
+            marks = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT artist_key, country FROM artist_region WHERE artist_key IN ({marks})", chunk
+            ):
+                out[r["artist_key"]] = r["country"]
+    return out
+
+
+def save_artist_regions(entries: list[tuple[str, str]], source: str = "llm", db_path: Path = DB_PATH) -> None:
+    """entries: (nazwa artysty, kod kraju)."""
+    now = time.time()
+    with get_conn(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO artist_region (artist_key, artist_name, country, source, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(artist_key) DO UPDATE SET
+                country=excluded.country, source=excluded.source, updated_at=excluded.updated_at
+            """,
+            [(name.strip().lower(), name.strip(), country, source, now) for name, country in entries if name.strip()],
         )
 
 

@@ -9,8 +9,5 @@ dist/
 data/cache.db*
 # Ustawienia lokalne (zawierają klucze API) — nie commitujemy
 data/config.json
-data/data/config.json
-data/data/cache.db
-data/config.json
-data/data/config.example.json
-data/config.json
+*.zip
+COMMIT_MESSAGE.txt

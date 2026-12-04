@@ -180,6 +180,16 @@ EXCLUSION_PRESETS: tuple[ExclusionPreset, ...] = (
         keywords=(),  # obsługiwane osobno: flaga explicit z Exportify, nie słowa kluczowe
     ),
     ExclusionPreset(
+        key="live_recordings",
+        label="🎤 Nagrania koncertowe (Live / z publicznością)",
+        keywords=("live", "live at", "live version", "remastered live"),
+    ),
+    ExclusionPreset(
+        key="skits_spoken",
+        label="🗣️ Skity / mówione wstawki bez muzyki",
+        keywords=("skit", "spoken word", "dialogue", "interview"),
+    ),
+    ExclusionPreset(
         key="holiday_kids",
         label="🎄 Świąteczne / Dla dzieci",
         keywords=("christmas", "holiday", "xmas", "kids", "children", "lullaby", "boże narodzenie"),
@@ -229,38 +239,114 @@ VIBE_BUCKETS: tuple[MoodBucket, ...] = (
 def list_exclusion_presets() -> list[dict]:
     return [{"key": p.key, "label": p.label} for p in EXCLUSION_PRESETS]
 
+def list_buckets() -> dict[str, list[dict]]:
+    return {
+        "vibes": [{"key": b.key, "title": b.title} for b in VIBE_BUCKETS],
+        "moods": [{"key": b.key, "title": b.title} for b in MOOD_BUCKETS],
+    }
+
+def _exclusion_haystack(track: dict, tokens: list[str]) -> str:
+    haystack_parts = [
+        *(g.strip().lower() for g in (track.get("artist_genres") or [])),
+        *(t.strip().lower() for t in (track.get("artist_tags") or [])),
+        *(t.strip().lower() for t in (track.get("track_tags") or [])),
+        (track.get("deezer_genre") or "").strip().lower(),
+        *(t for t in tokens if not t.startswith(_NON_STYLE_PREFIXES)),
+    ]
+    if "anime" in tokens:  # OST z anime liczy się jako japońskie, nie jako klasyka/OST
+        haystack_parts = [p for p in haystack_parts if p not in _OST_CLASSICAL_TOKENS]
+    return " | ".join(p for p in haystack_parts if p)
+
+
+def _build_labeled_exclusion_patterns(
+    exclude_presets: list[str] | None = None,
+    exclude_keywords: list[str] | None = None,
+) -> list[tuple[str, re.Pattern[str]]]:
+    seen: set[str] = set()
+    out: list[tuple[str, re.Pattern[str]]] = []
+    for key in exclude_presets or []:
+        preset = _EXCLUSION_PRESET_MAP.get(key.strip().lower())
+        if not preset:
+            continue
+        for kw in preset.keywords:
+            kl = kw.strip().lower()
+            if kl and kl not in seen:
+                seen.add(kl)
+                out.append((preset.key, re.compile(r"(?<!\w)" + re.escape(kl) + r"(?!\w)")))
+    for kw in exclude_keywords or []:
+        kl = kw.strip().lower()
+        if kl and kl not in seen:
+            seen.add(kl)
+            out.append((kl, re.compile(r"(?<!\w)" + re.escape(kl) + r"(?!\w)")))
+    return out
+
 
 def build_exclusion_patterns(
     exclude_presets: list[str] | None = None,
     exclude_keywords: list[str] | None = None,
 ) -> list[re.Pattern[str]]:
-    raw_kws: list[str] = []
-    for key in exclude_presets or []:
-        preset = _EXCLUSION_PRESET_MAP.get(key.strip().lower())
-        if preset:
-            raw_kws.extend(preset.keywords)
-    for kw in exclude_keywords or []:
-        cleaned = kw.strip().lower()
-        if cleaned:
-            raw_kws.append(cleaned)
-    return [re.compile(r"(?<!\w)" + re.escape(kw) + r"(?!\w)") for kw in dict.fromkeys(raw_kws)]
+    return [pat for _, pat in _build_labeled_exclusion_patterns(exclude_presets, exclude_keywords)]
 
 
 def is_track_excluded(track: dict, patterns: list[re.Pattern[str]], tokens: list[str] | None = None) -> bool:
     if not patterns:
         return False
     toks = tokens if tokens is not None else _extract_track_tokens(track)
-    haystack_parts = [
-        *(g.strip().lower() for g in (track.get("artist_genres") or [])),
-        *(t.strip().lower() for t in (track.get("artist_tags") or [])),
-        *(t.strip().lower() for t in (track.get("track_tags") or [])),
-        (track.get("deezer_genre") or "").strip().lower(),
-        *(t for t in toks if not t.startswith(_NON_STYLE_PREFIXES)),
-    ]
-    if "anime" in toks:  # OST z anime liczy się jako japońskie, nie jako klasyka/OST
-        haystack_parts = [p for p in haystack_parts if p not in _OST_CLASSICAL_TOKENS]
-    haystack = " | ".join(p for p in haystack_parts if p)
+    haystack = _exclusion_haystack(track, toks)
     return bool(haystack) and any(pat.search(haystack) for pat in patterns)
+
+
+def _match_exclusion_reason(
+    track: dict,
+    labeled_patterns: list[tuple[str, re.Pattern[str]]],
+    drop_explicit: bool,
+    drop_live: bool,
+    drop_spoken: bool,
+    tokens: list[str] | None = None,
+) -> str | None:
+    if drop_explicit and bool(track.get("ex_explicit")):
+        return "Wykluczony: wulgarny (explicit)"
+    if drop_live and (track.get("af_liveness") or 0) >= 0.8:
+        return "Wykluczony: nagranie koncertowe (live)"
+    if drop_spoken and (track.get("af_speechiness") or 0) >= 0.66 and (track.get("af_instrumentalness") or 0) < 0.5:
+        return "Wykluczony: skit / mowa"
+    if not labeled_patterns:
+        return None
+    toks = tokens if tokens is not None else _extract_track_tokens(track)
+    haystack = _exclusion_haystack(track, toks)
+    if not haystack:
+        return None
+    for label, pat in labeled_patterns:
+        m = pat.search(haystack)
+        if m:
+            matched = m.group(0)
+            if label == matched.lower():
+                return f"Wykluczony: „{matched}”"
+            return f"Wykluczony: {label} ({matched})"
+    return None
+
+
+def _filter_excluded_with_reasons(
+    tracks: list[dict],
+    exclude_presets: list[str] | None = None,
+    exclude_keywords: list[str] | None = None,
+) -> tuple[list[dict], list[tuple[dict, str]]]:
+    labeled_patterns = _build_labeled_exclusion_patterns(exclude_presets, exclude_keywords)
+    chosen = {str(k).strip().lower() for k in (exclude_presets or [])}
+    drop_explicit = "explicit" in chosen
+    drop_live = "live_recordings" in chosen
+    drop_spoken = "skits_spoken" in chosen
+    if not labeled_patterns and not (drop_explicit or drop_live or drop_spoken):
+        return tracks, []
+    kept: list[dict] = []
+    excluded: list[tuple[dict, str]] = []
+    for t in tracks:
+        reason = _match_exclusion_reason(t, labeled_patterns, drop_explicit, drop_live, drop_spoken)
+        if reason is not None:
+            excluded.append((t, reason))
+        else:
+            kept.append(t)
+    return kept, excluded
 
 
 def filter_excluded_tracks(
@@ -268,16 +354,8 @@ def filter_excluded_tracks(
     exclude_presets: list[str] | None = None,
     exclude_keywords: list[str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
-    patterns = build_exclusion_patterns(exclude_presets, exclude_keywords)
-    drop_explicit = "explicit" in {str(k).strip().lower() for k in (exclude_presets or [])}
-    if not patterns and not drop_explicit:
-        return tracks, []
-    kept: list[dict] = []
-    excluded: list[dict] = []
-    for t in tracks:
-        is_out = (drop_explicit and bool(t.get("ex_explicit"))) or (bool(patterns) and is_track_excluded(t, patterns))
-        (excluded if is_out else kept).append(t)
-    return kept, excluded
+    kept, excluded = _filter_excluded_with_reasons(tracks, exclude_presets, exclude_keywords)
+    return kept, [t for t, _ in excluded]
 
 
 def collect_available_tags(tracks: list[dict], limit: int = 45) -> list[dict]:
@@ -846,6 +924,20 @@ def _flow_order(tracks: list[dict]) -> list[dict]:
     return _separate_same_artist([tracks[i] for i in rising + falling])
 
 
+def _all_genres(t: dict, limit: int = 20) -> list[str]:
+    """Wszystkie znane gatunki/tagi utworu (Exportify, artysta, album) bez powtórzeń."""
+    seen: dict[str, None] = {}
+    for key in ("track_tags", "artist_tags", "artist_genres"):
+        for g in t.get(key) or []:
+            g = str(g).strip()
+            if g:
+                seen.setdefault(g.lower(), None)
+    dz = str(t.get("deezer_genre") or "").strip()
+    if dz:
+        seen.setdefault(dz.lower(), None)
+    return list(seen)[:limit]
+
+
 def _avg_field(tracks: list[dict], key: str, ndigits: int) -> float | int | None:
     vals = [float(t[key]) for t in tracks if t.get(key) is not None]
     if not vals:
@@ -910,6 +1002,22 @@ def _summarize_cluster(cluster_id: str, title: str, description: str, tracks: li
                 "mood_source": m.source,
                 "mood_tags": (t.get("mood_tags") or [])[:3],
                 "popularity": t.get("ex_popularity"),
+                # Pełne dane do eksportu CSV (Exportify + nasze oceny)
+                "isrc": t.get("isrc"),
+                "genres_all": _all_genres(t),
+                "spotify_valence": t.get("af_valence"),
+                "spotify_energy": t.get("af_energy"),
+                "danceability": t.get("af_danceability"),
+                "acousticness": t.get("af_acousticness"),
+                "instrumentalness": t.get("af_instrumentalness"),
+                "speechiness": t.get("af_speechiness"),
+                "liveness": t.get("af_liveness"),
+                "loudness": t.get("af_loudness"),
+                "key": t.get("af_key"),
+                "mode": t.get("af_mode"),
+                "time_signature": t.get("af_time_signature"),
+                "explicit": t.get("ex_explicit"),
+                "label": t.get("ex_label"),
             }
             for t, m in zip(tracks, moods)
         ],
@@ -953,6 +1061,85 @@ def _auto_label_from_tokens(tracks: list[dict], index: int) -> tuple[str, str]:
     artists = Counter(t["primary_artist"] for t in tracks).most_common(2)
     return f"Klimat #{index + 1}: " + ", ".join(a for a, _ in artists), "Grupa utworów o zbliżonym profilu artystów i epoki"
 
+_REJECTED_SORT_ORDER = {
+    "low_score": 0,
+    "small_cluster": 1,
+    "no_data": 2,
+    "ai_unassigned": 3,
+    "trimmed": 4,
+    "excluded": 5,
+}
+
+
+def _has_audio_features(track: dict) -> bool:
+    return any(
+        track.get(col) is not None
+        for col in ("af_valence", "af_energy", "af_danceability", "af_acousticness")
+    )
+
+
+def _build_data_coverage(deduped_tracks: list[dict]) -> dict:
+    total = len(deduped_tracks)
+    with_audio = sum(1 for t in deduped_tracks if _has_audio_features(t))
+    missing = [t for t in deduped_tracks if not _has_audio_features(t)]
+    return {
+        "total_unique": total,
+        "with_audio": with_audio,
+        "missing_audio": len(missing),
+        "audio_pct": round(100.0 * with_audio / total, 1) if total else 0.0,
+        "missing_audio_tracks": [
+            {
+                "id": t["id"],
+                "uri": t["uri"],
+                "name": t["name"],
+                "primary_artist": t["primary_artist"],
+                "album_name": t.get("album_name", ""),
+                "source_playlists": t.get("source_playlists", []),
+            }
+            for t in missing
+        ],
+    }
+
+
+def _make_rejected_entry(
+    track: dict,
+    reason_code: str,
+    reason_label: str,
+    best_score: float | None = None,
+    top_candidates: list[dict] | None = None,
+) -> dict:
+    return {
+        "id": track["id"],
+        "uri": track["uri"],
+        "name": track["name"],
+        "artists": track.get("artists") or [track.get("primary_artist", "")],
+        "primary_artist": track["primary_artist"],
+        "album_name": track.get("album_name", ""),
+        "release_year": track.get("release_year"),
+        "bpm": round(track["bpm"]) if track.get("bpm") else None,
+        "image_url": track.get("image_url", ""),
+        "preview_url": track.get("preview_url"),
+        "tags": _all_genres(track, limit=6),
+        "source_playlists": track.get("source_playlists", []),
+        "has_audio": _has_audio_features(track),
+        "reason_code": reason_code,
+        "reason_label": reason_label,
+        "best_score": best_score,
+        "top_candidates": top_candidates or [],
+    }
+
+
+def _finalize_rejected(entries: list[dict]) -> tuple[list[dict], dict[str, int]]:
+    entries.sort(
+        key=lambda e: (
+            _REJECTED_SORT_ORDER.get(e["reason_code"], 99),
+            -(e["best_score"] if e["best_score"] is not None else -1.0),
+            (e["primary_artist"] or "").lower(),
+            (e["name"] or "").lower(),
+        )
+    )
+    summary = dict(Counter(e["reason_code"] for e in entries))
+    return entries, summary
 
 def cluster_tracks(
     raw_tracks: list[dict],
@@ -967,6 +1154,10 @@ def cluster_tracks(
     max_duration_minutes: int | None = None,
     limit_mode: str = "split",
     bans: dict[str, set[str]] | None = None,
+    only_thematic: bool = False,
+    score_threshold: float = 2.0,
+    use_artist_rule: bool = False,
+    pins: tuple[dict[str, str], dict[str, str]] | None = None,
 ) -> dict:
     """Cluster deduplicated tracks by vibes, genres, or auto TF-IDF.
 
@@ -974,7 +1165,13 @@ def cluster_tracks(
     Dotyczy trybów „moods" i „vibes"; w trybie auto id grup nie są stabilne, więc poprawki nie działają."""
     duplicates_report = find_duplicates(raw_tracks)
     deduped_tracks = _dedupe_tracks(raw_tracks)
-    tracks, excluded_tracks = filter_excluded_tracks(deduped_tracks, exclude_presets, exclude_keywords)
+    tracks, excluded_with_reasons = _filter_excluded_with_reasons(deduped_tracks, exclude_presets, exclude_keywords)
+    excluded_tracks = [t for t, _ in excluded_with_reasons]
+    data_coverage = _build_data_coverage(deduped_tracks)
+
+    rejected_entries: list[dict] = [
+        _make_rejected_entry(t, "excluded", reason) for t, reason in excluded_with_reasons
+    ]
 
     base_meta = {
         "duplicates": duplicates_report,
@@ -983,6 +1180,7 @@ def cluster_tracks(
         "excluded_count": len(excluded_tracks),
         "skipped_small_count": 0,
         "available_tags": collect_available_tags(deduped_tracks),
+        "data_coverage": data_coverage,
         "excluded_tracks": [
             {"id": t["id"], "name": t["name"], "primary_artist": t["primary_artist"], "tags": (t.get("artist_tags") or t.get("artist_genres") or [])[:4]}
             for t in excluded_tracks[:150]
@@ -990,15 +1188,28 @@ def cluster_tracks(
     }
 
     if not tracks:
-        return {"clusters": [], **base_meta}
+        rejected_sorted, rejected_summary = _finalize_rejected(rejected_entries)
+        return {
+            "clusters": [],
+            "rejected_tracks": rejected_sorted,
+            "rejected_summary": rejected_summary,
+            **base_meta,
+        }
 
     token_lists = [_extract_track_tokens(t) for t in tracks]
     clusters: list[dict] = []
     skipped_small_ids: set[str] = set()
 
+    track_diag: dict[str, dict] = {}
+    small_cluster_note: dict[str, tuple[str, int]] = {}
+    matched_bucket_ids: set[str] = set()
+    auto_untagged_ids: set[str] = set()
+    auto_small_ids: set[str] = set()
+
     if mode == "auto":
         tagged_pairs = [(t, toks) for t, toks in zip(tracks, token_lists) if _has_style_tokens(toks)]
         untagged = [t for t, toks in zip(tracks, token_lists) if not _has_style_tokens(toks)]
+        auto_untagged_ids = {t["id"] for t in untagged}
         leftover: list[dict] = []
 
         if tagged_pairs:
@@ -1015,6 +1226,7 @@ def cluster_tracks(
             for grp in grouped.values():
                 if len(grp) < min_cluster_size and len(grouped) > 1:
                     leftover.extend(grp)
+                    auto_small_ids.update(t["id"] for t in grp)
                 else:
                     valid_groups.append(grp)
 
@@ -1023,7 +1235,7 @@ def cluster_tracks(
                 title, desc = _auto_label_from_tokens(grp, idx)
                 _emit_cluster_with_limits(clusters, f"auto-{idx + 1}", title, desc, grp, max_tracks, max_duration_minutes, limit_mode, min_cluster_size)
 
-        if len(untagged) >= min_cluster_size or not clusters:
+        if (not only_thematic and len(untagged) >= min_cluster_size) or not clusters:
             if untagged:
                 _emit_cluster_with_limits(clusters, "untagged", "❔ Brak tagów / Do rozpoznania", "Utwory bez rozpoznanych tagów gatunkowych na Deezer/iTunes", untagged, max_tracks, max_duration_minutes, limit_mode, min_cluster_size)
         else:
@@ -1031,44 +1243,92 @@ def cluster_tracks(
 
         leftover = list({t["id"]: t for t in leftover}.values())
         if leftover:
-            if len(leftover) >= min_cluster_size or not clusters:
+            if (not only_thematic and len(leftover) >= min_cluster_size) or not clusters:
                 _emit_cluster_with_limits(clusters, "auto-misc", "🎲 Różne / Perełki poza schematem", "Utwory z niszowych gatunków", leftover, max_tracks, max_duration_minutes, limit_mode, min_cluster_size)
             else:
                 skipped_small_ids.update(t["id"] for t in leftover)
     else:
         is_vibe_mode = mode == "vibes"
         active_buckets = VIBE_BUCKETS if is_vibe_mode else MOOD_BUCKETS
+        bucket_titles = {b.key: b.title for b in active_buckets}
+        active_keys = set(bucket_titles)
+        track_pins, artist_pins = pins or ({}, {})
+
         buckets_scored: dict[str, list[tuple[float, dict]]] = defaultdict(list)
         misc_tagged: list[dict] = []
         misc_untagged: list[dict] = []
+        pinned_buckets: set[str] = set()  # koszyki z ręcznym przypisaniem nie spadają poniżej minimum
+        track_bucket_scores: dict[str, dict[str, float]] = {}
 
         for t, toks in zip(tracks, token_lists):
             mood = estimate_mood(t)
             banned = (bans or {}).get(t["id"]) or set()
-            scores = sorted(
-                (
-                    (b.key, _score_mood_bucket(t, toks, b, vibe_mode=is_vibe_mode, mood=mood))
-                    for b in active_buckets
-                    if b.key not in banned
-                ),
-                key=lambda x: x[1],
-                reverse=True,
-            )
+            raw_scores = {
+                b.key: _score_mood_bucket(t, toks, b, vibe_mode=is_vibe_mode, mood=mood)
+                for b in active_buckets
+                if b.key not in banned
+            }
+            track_bucket_scores[t["id"]] = raw_scores
+            scores = sorted(raw_scores.items(), key=lambda x: x[1], reverse=True)
             best_key, best_score = scores[0] if scores else (None, 0.0)
-            if best_key is not None and best_score >= 2.0:
+            top_candidates = [
+                {"key": k, "title": bucket_titles[k], "score": round(sc, 2)}
+                for k, sc in scores[:3]
+                if sc > 0
+            ]
+            has_style = _has_style_tokens(toks)
+            track_diag[t["id"]] = {
+                "best_score": round(best_score, 2) if scores else 0.0,
+                "top_candidates": top_candidates,
+                "has_style": has_style,
+            }
+
+            artist_low = (t.get("primary_artist") or "").strip().lower()
+            pinned_key = track_pins.get(t["id"]) or artist_pins.get(artist_low)
+            if pinned_key and pinned_key in active_keys and pinned_key not in banned:
+                matched_bucket_ids.add(t["id"])
+                pinned_buckets.add(pinned_key)
+                buckets_scored[pinned_key].append((99.0, t))
+                continue
+
+            if best_key is not None and best_score >= score_threshold:
+                matched_bucket_ids.add(t["id"])
                 buckets_scored[best_key].append((best_score, t))
                 if allow_overlap:
                     extra = 0
+                    sec_floor = max(score_threshold, 1.0)
                     for sec_key, sec_score in scores[1:]:
-                        if sec_score >= 2.2 and (sec_score >= 3.0 or sec_score >= best_score * 0.65):
+                        if sec_score >= sec_floor and (sec_score >= score_threshold + 1.0 or sec_score >= best_score * 0.65):
                             buckets_scored[sec_key].append((sec_score, t))
                             extra += 1
                             if extra >= 2:
                                 break
-            elif _has_style_tokens(toks):
+            elif has_style:
                 misc_tagged.append(t)
             else:
                 misc_untagged.append(t)
+
+        # Reguła artysty: odrzucone utwory dołączają do dominującego koszyka tego artysty
+        if use_artist_rule and (misc_tagged or misc_untagged):
+            group_members = {k: [item for _, item in items] for k, items in buckets_scored.items()}
+            dominant_by_artist = _find_dominant_group_by_artist(group_members)
+            if dominant_by_artist:
+                def _rescue(pool: list[dict]) -> list[dict]:
+                    still_left: list[dict] = []
+                    for t in pool:
+                        artist_low = (t.get("primary_artist") or "").strip().lower()
+                        dom_key = dominant_by_artist.get(artist_low)
+                        banned = (bans or {}).get(t["id"]) or set()
+                        sc_in_dom = track_bucket_scores.get(t["id"], {}).get(dom_key or "", 0.0)
+                        if dom_key and dom_key not in banned and sc_in_dom >= 0.0:
+                            matched_bucket_ids.add(t["id"])
+                            buckets_scored[dom_key].append((max(sc_in_dom, score_threshold), t))
+                        else:
+                            still_left.append(t)
+                    return still_left
+
+                misc_tagged = _rescue(misc_tagged)
+                misc_untagged = _rescue(misc_untagged)
 
         for b in active_buckets:
             scored_items = buckets_scored.get(b.key, [])
@@ -1080,7 +1340,9 @@ def cluster_tracks(
                 if item["id"] not in seen_b:
                     seen_b.add(item["id"])
                     grp.append(item)
-            if len(grp) < min_cluster_size and len(tracks) >= min_cluster_size * 2:
+            if b.key not in pinned_buckets and len(grp) < min_cluster_size and len(tracks) >= min_cluster_size * 2:
+                for item in grp:
+                    small_cluster_note.setdefault(item["id"], (b.title, len(grp)))
                 misc_tagged.extend(grp)
                 continue
             _emit_cluster_with_limits(clusters, b.key, b.title, b.description, grp, max_tracks, max_duration_minutes, limit_mode, min_cluster_size)
@@ -1089,30 +1351,106 @@ def cluster_tracks(
         misc_untagged = list({t["id"]: t for t in misc_untagged}.values())
 
         small_pool: list[dict] = []
-        if len(misc_tagged) >= min_cluster_size:
+        if not only_thematic and len(misc_tagged) >= min_cluster_size:
             _emit_cluster_with_limits(clusters, "misc", "🎲 Inne gatunki (niszowe)", "Utwory z tagami spoza głównych kategorii", misc_tagged, max_tracks, max_duration_minutes, limit_mode, min_cluster_size)
         else:
             small_pool.extend(misc_tagged)
 
-        if len(misc_untagged) >= min_cluster_size:
+        if not only_thematic and len(misc_untagged) >= min_cluster_size:
             _emit_cluster_with_limits(clusters, "untagged", "❔ Brak tagów / Do rozpoznania", "Utwory bez rozpoznanych tagów gatunkowych na Deezer/iTunes", misc_untagged, max_tracks, max_duration_minutes, limit_mode, min_cluster_size)
         else:
             small_pool.extend(misc_untagged)
 
         small_pool = list({t["id"]: t for t in small_pool}.values())
         if small_pool:
-            if len(small_pool) >= min_cluster_size or not clusters:
+            if (not only_thematic and len(small_pool) >= min_cluster_size) or not clusters:
                 _emit_cluster_with_limits(clusters, "misc-pool", "🎲 Pozostałe / Różne", "Połączone utwory z drobnych grup poniżej minimalnego progu", small_pool, max_tracks, max_duration_minutes, limit_mode, min_cluster_size)
             else:
                 skipped_small_ids.update(t["id"] for t in small_pool)
 
     clusters.sort(key=lambda c: c["track_count"], reverse=True)
+
+    # Pełna lista utworów, które nie trafiły do żadnej wynikowej playlisty
+    assigned_ids = {tr["id"] for c in clusters for tr in c["tracks"]}
+    for t in tracks:
+        tid = t["id"]
+        if tid in assigned_ids:
+            continue
+        if mode == "auto":
+            if tid in auto_untagged_ids:
+                rejected_entries.append(_make_rejected_entry(t, "no_data", "Brak tagów / danych gatunkowych"))
+            elif tid in auto_small_ids:
+                rejected_entries.append(_make_rejected_entry(t, "small_cluster", f"Grupa poniżej minimum (< {min_cluster_size})"))
+            else:
+                rejected_entries.append(_make_rejected_entry(t, "trimmed", "Przycięty limitem rozmiaru playlisty"))
+        else:
+            diag = track_diag.get(tid) or {}
+            best_sc = diag.get("best_score")
+            top_cands = diag.get("top_candidates") or []
+            if tid in small_cluster_note:
+                b_title, grp_len = small_cluster_note[tid]
+                reason_code = "small_cluster"
+                reason_label = f"Za mała grupa: {b_title} ({grp_len} < {min_cluster_size})"
+            elif tid in matched_bucket_ids:
+                reason_code = "trimmed"
+                reason_label = "Przycięty limitem rozmiaru playlisty"
+            elif not diag.get("has_style"):
+                reason_code = "no_data"
+                reason_label = "Brak tagów / danych gatunkowych"
+            else:
+                reason_code = "low_score"
+                sc_txt = f"{best_sc:.2f}" if best_sc is not None else "0.00"
+                reason_label = f"Wynik poniżej progu ({sc_txt} < {score_threshold:.2f})"
+            rejected_entries.append(
+                _make_rejected_entry(t, reason_code, reason_label, best_score=best_sc, top_candidates=top_cands)
+            )
+
+    rejected_sorted, rejected_summary = _finalize_rejected(rejected_entries)
     base_meta["skipped_small_count"] = len(skipped_small_ids)
-    return {"clusters": clusters, **base_meta}
+    return {
+        "clusters": clusters,
+        "rejected_tracks": rejected_sorted,
+        "rejected_summary": rejected_summary,
+        **base_meta,
+    }
+
+def _find_dominant_group_by_artist(group_members: dict[str, list[dict]]) -> dict[str, str]:
+    """Dla każdego artysty z >= 2 przypisanymi utworami wyznacza jego główną grupę (>= 50% jego utworów)."""
+    counts: dict[str, Counter[str]] = defaultdict(Counter)
+    for gkey, members in group_members.items():
+        seen_ids: set[str] = set()
+        for t in members:
+            if t["id"] in seen_ids:
+                continue
+            seen_ids.add(t["id"])
+            artist = (t.get("primary_artist") or "").strip().lower()
+            if artist:
+                counts[artist][gkey] += 1
+
+    dominant: dict[str, str] = {}
+    for artist, ctr in counts.items():
+        total = sum(ctr.values())
+        top_key, top_cnt = ctr.most_common(1)[0]
+        if total >= 2 and top_cnt >= 2 and (top_cnt / total) >= 0.5:
+            dominant[artist] = top_key
+    return dominant
+
+_MICRO_STYLE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("metal", ("metal", "hardcore", "screamo", "djent", "thrash")),
+    ("classical", ("classical", "orchestral", "symphony", "opera", "piano", "neoclassical", "klasyczna")),
+    ("soundtrack", ("soundtrack", "film score", "films/games", "ścieżka dźwiękowa", "vgm", "video game")),
+    ("hip-hop", ("hip-hop", "hip hop", "rap", "trap", "drill", "grime", "boom bap")),
+    ("electronic", ("electronic", "electro", "techno", "house", "edm", "dance", "disco", "dubstep", "dnb", "trance", "synthwave", "phonk", "hardstyle")),
+    ("rock", ("rock", "punk", "grunge", "emo", "shoegaze", "slowcore", "post-punk", "cold wave", "darkwave")),
+    ("indie_alt", ("indie", "alternative", "bedroom pop", "dream pop")),
+    ("soul_rnb_jazz", ("r&b", "rnb", "soul", "funk", "jazz", "blues", "motown", "swing", "reggae", "ska")),
+    ("folk_acoustic", ("folk", "acoustic", "singer-songwriter", "singer & songwriter", "country", "americana", "szanty")),
+    ("pop", ("pop", "city pop", "vocaloid", "kayōkyoku", "kayokyoku", "k-pop", "j-pop", "disco polo")),
+)
 
 
-def build_mood_micro_groups(tracks: list[dict], max_groups: int = 28) -> tuple[list[dict], dict[str, list[dict]]]:
-    """Grupuje utwory lokalnie w 15-28 drobnych mikro-nastrojów pod otwarte grupowanie AI."""
+def build_mood_micro_groups(tracks: list[dict], max_groups: int = 42) -> tuple[list[dict], dict[str, list[dict]]]:
+    """Grupuje utwory lokalnie w drobne mikro-nastroje pod otwarte grupowanie AI."""
     buckets: dict[tuple[str, str, str, str], list[dict]] = defaultdict(list)
     for t in tracks:
         toks = _extract_track_tokens(t)
@@ -1128,31 +1466,43 @@ def build_mood_micro_groups(tracks: list[dict], max_groups: int = 28) -> tuple[l
         v_band = "sad" if (m.valence is not None and m.valence < 0.38) else ("happy" if (m.valence is not None and m.valence >= 0.65) else "midval")
         e_band = "calm" if (m.energy is not None and m.energy < 0.42) else ("intense" if (m.energy is not None and m.energy >= 0.68) else "mideng")
 
+        style_toks = [tok for tok in toks if not tok.startswith(_NON_STYLE_PREFIXES)]
         style = "other"
-        for cand in ("metal", "classical", "soundtrack", "electronic", "techno", "house", "hip-hop", "rap", "trap", "rock", "indie", "pop", "r&b", "soul", "jazz", "folk", "acoustic"):
-            if any(cand in tok for tok in toks if not tok.startswith(_NON_STYLE_PREFIXES)):
-                style = cand
+        for family, needles in _MICRO_STYLE_GROUPS:
+            if any(n in tok for tok in style_toks for n in needles):
+                style = family
                 break
 
         buckets[(lang, style, v_band, e_band)].append(t)
 
-    # Łączymy zbyt małe mikro-grupki (< 6 utworów) po (lang, style, v_band)
+    # 1) Małe mikro-grupki (< 8 utworów) łączymy po (lang, style, v_band)
     merged: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     final_buckets: list[tuple[tuple[str, ...], list[dict]]] = []
     for key, grp in buckets.items():
-        if len(grp) < 6:
+        if len(grp) < 8:
             merged[(key[0], key[1], key[2])].extend(grp)
         else:
             final_buckets.append((key, grp))
     for m_key, m_grp in merged.items():
         final_buckets.append((m_key, m_grp))
 
+    # 2) Jeśli nadal za dużo grup, łączymy najmniejsze po (lang, style) zamiast robić worek "mixed"
     final_buckets.sort(key=lambda x: len(x[1]), reverse=True)
+    if len(final_buckets) > max_groups:
+        keep = final_buckets[: max_groups - 8]
+        by_style: dict[tuple[str, str], list[dict]] = defaultdict(list)
+        for key, grp in final_buckets[max_groups - 8 :]:
+            by_style[(key[0], key[1])].extend(grp)
+        tail_groups = sorted(by_style.items(), key=lambda x: len(x[1]), reverse=True)
+        final_buckets = keep + tail_groups
+
     if len(final_buckets) > max_groups:
         keep = final_buckets[: max_groups - 1]
         tail = [t for _, grp in final_buckets[max_groups - 1 :] for t in grp]
         keep.append((("mixed", "various", "mixed"), tail))
         final_buckets = keep
+
+    final_buckets.sort(key=lambda x: len(x[1]), reverse=True)
 
     summaries: list[dict] = []
     id_to_tracks: dict[str, list[dict]] = {}
@@ -1193,6 +1543,10 @@ def assemble_ai_clusters(
     max_duration_minutes: int | None = None,
     limit_mode: str = "split",
     allow_overlap: bool = True,
+    only_thematic: bool = False,
+    score_threshold: float = 2.0,
+    use_artist_rule: bool = False,
+    micro_summaries: list[dict] | None = None,
 ) -> dict:
     """Składa wynik clusteringu z otwartego planu playlist zwróconego przez AI.
 
@@ -1201,7 +1555,13 @@ def assemble_ai_clusters(
     przydzieliło nigdzie, trafiają do „Inne klimaty"."""
     duplicates_report = find_duplicates(raw_tracks)
     deduped_tracks = _dedupe_tracks(raw_tracks)
-    tracks, excluded_tracks = filter_excluded_tracks(deduped_tracks, exclude_presets, exclude_keywords)
+    tracks, excluded_with_reasons = _filter_excluded_with_reasons(deduped_tracks, exclude_presets, exclude_keywords)
+    excluded_tracks = [t for t, _ in excluded_with_reasons]
+    data_coverage = _build_data_coverage(deduped_tracks)
+
+    rejected_entries: list[dict] = [
+        _make_rejected_entry(t, "excluded", reason) for t, reason in excluded_with_reasons
+    ]
 
     base_meta = {
         "duplicates": duplicates_report,
@@ -1210,6 +1570,7 @@ def assemble_ai_clusters(
         "excluded_count": len(excluded_tracks),
         "skipped_small_count": 0,
         "available_tags": collect_available_tags(deduped_tracks),
+        "data_coverage": data_coverage,
         "excluded_tracks": [
             {"id": t["id"], "name": t["name"], "primary_artist": t["primary_artist"], "tags": (t.get("artist_tags") or t.get("artist_genres") or [])[:4]}
             for t in excluded_tracks[:150]
@@ -1237,26 +1598,104 @@ def assemble_ai_clusters(
         else:
             resolved.append((plan, grp))
 
+    # 1b) Jeśli użytkownik obniżył próg czułości (< 2.0), dociągamy spójne pominięte mikro-grupy do najbliższej playlisty AI
+    if score_threshold < 2.0 and resolved and micro_summaries:
+        summary_by_id = {s["id"]: s for s in micro_summaries}
+
+        def _micro_meta(mid: str) -> tuple[str, str, float | None]:
+            s = summary_by_id.get(mid) or {}
+            parts = [p.strip() for p in (s.get("vibe_key") or "").split("/")]
+            lang = parts[0] if len(parts) >= 1 else "global"
+            style = parts[1] if len(parts) >= 2 else "other"
+            return lang, style, s.get("avg_valence")
+
+        # Profil każdej playlisty AI na podstawie jej mikro-grup
+        playlist_profiles: list[tuple[Counter[str], Counter[str], float | None]] = []
+        for plan, _ in resolved:
+            langs: Counter[str] = Counter()
+            styles: Counter[str] = Counter()
+            vals: list[float] = []
+            for mid in plan.get("micro_ids") or []:
+                if mid in summary_by_id:
+                    lg, st, av = _micro_meta(mid)
+                    langs[lg] += 1
+                    styles[st] += 1
+                    if av is not None:
+                        vals.append(av)
+            playlist_profiles.append((langs, styles, (sum(vals) / len(vals)) if vals else None))
+
+        for mid, grp in id_to_tracks.items():
+            if mid in used_micro:
+                continue
+            lg, st, av = _micro_meta(mid)
+            if lg == "mixed" or st == "various":
+                continue
+            best_idx, best_sim = -1, -99.0
+            for idx_p, (p_langs, p_styles, p_val) in enumerate(playlist_profiles):
+                sim = 0.0
+                if p_langs.get(lg, 0) > 0:
+                    sim += 1.2
+                elif lg in ("japanese", "polish") and p_langs.get("japanese" if lg == "polish" else "polish", 0) > 0:
+                    sim -= 2.5
+                if st != "other" and p_styles.get(st, 0) > 0:
+                    sim += 1.2
+                if av is not None and p_val is not None:
+                    sim += max(0.0, 0.8 - abs(av - p_val) * 1.6)
+                if sim > best_sim:
+                    best_sim, best_idx = sim, idx_p
+            if best_idx >= 0 and best_sim >= score_threshold:
+                used_micro.add(mid)
+                for t in grp:
+                    resolved[best_idx][1][t["id"]] = t
+
+    # 1c) Reguła artysty: pominięte utwory artysty dołączają do jego głównej playlisty AI
+    if use_artist_rule and resolved:
+        group_members = {str(i): list(grp.values()) for i, (_, grp) in enumerate(resolved)}
+        dominant_by_artist = _find_dominant_group_by_artist(group_members)
+        if dominant_by_artist:
+            assigned_so_far = {tid for _, grp in resolved for tid in grp}
+            for mid, grp in id_to_tracks.items():
+                if mid in used_micro:
+                    continue
+                for t in grp:
+                    if t["id"] in assigned_so_far:
+                        continue
+                    artist_low = (t.get("primary_artist") or "").strip().lower()
+                    dom_idx_str = dominant_by_artist.get(artist_low)
+                    if dom_idx_str is not None:
+                        resolved[int(dom_idx_str)][1][t["id"]] = t
+                        assigned_so_far.add(t["id"])
+
     # 2) grupy -> klastry
     clusters: list[dict] = []
     small_pool: list[dict] = []
+    ai_small_note: dict[str, tuple[str, int]] = {}
+    ai_assigned_before_trim: set[str] = set()
     for idx, (plan, grp) in enumerate(resolved):
         members = list(grp.values())
         if len(members) < min_cluster_size and len(tracks) >= min_cluster_size * 2:
+            for m in members:
+                ai_small_note.setdefault(m["id"], (plan["title"], len(members)))
             small_pool.extend(members)
             continue
+        ai_assigned_before_trim.update(m["id"] for m in members)
         _emit_cluster_with_limits(
             clusters, f"ai-{idx + 1}", plan["title"], plan.get("description", ""), members,
             max_tracks, max_duration_minutes, limit_mode, min_cluster_size,
         )
 
     # 3) mikro-grupy pominięte przez AI
-    small_pool.extend(t for mid, grp in id_to_tracks.items() if mid not in used_micro for t in grp)
+    ai_unassigned_ids: set[str] = set()
+    for mid, grp in id_to_tracks.items():
+        if mid not in used_micro:
+            for t in grp:
+                ai_unassigned_ids.add(t["id"])
+                small_pool.append(t)
     small_pool = list({t["id"]: t for t in small_pool}.values())
 
     skipped_small = 0
     if small_pool:
-        if len(small_pool) >= min_cluster_size or not clusters:
+        if (not only_thematic and len(small_pool) >= min_cluster_size) or not clusters:
             _emit_cluster_with_limits(
                 clusters, "ai-misc", "🎲 Poza schematem / Inne klimaty", "Utwory z drobnych grup spoza głównych playlist",
                 small_pool, max_tracks, max_duration_minutes, limit_mode, min_cluster_size,
@@ -1265,5 +1704,27 @@ def assemble_ai_clusters(
             skipped_small = len(small_pool)
 
     clusters.sort(key=lambda c: c["track_count"], reverse=True)
+
+    assigned_ids = {tr["id"] for c in clusters for tr in c["tracks"]}
+    for t in tracks:
+        tid = t["id"]
+        if tid in assigned_ids:
+            continue
+        if tid in ai_small_note:
+            p_title, p_len = ai_small_note[tid]
+            rejected_entries.append(_make_rejected_entry(t, "small_cluster", f"Za mała grupa AI: {p_title} ({p_len} < {min_cluster_size})"))
+        elif tid in ai_assigned_before_trim:
+            rejected_entries.append(_make_rejected_entry(t, "trimmed", "Przycięty limitem rozmiaru playlisty"))
+        elif tid in ai_unassigned_ids:
+            rejected_entries.append(_make_rejected_entry(t, "ai_unassigned", "Pominięty przez AI (poza głównymi nastrojami)"))
+        else:
+            rejected_entries.append(_make_rejected_entry(t, "ai_unassigned", "Poza grupami tematycznymi"))
+
+    rejected_sorted, rejected_summary = _finalize_rejected(rejected_entries)
     base_meta["skipped_small_count"] = skipped_small
-    return {"clusters": clusters, **base_meta}
+    return {
+        "clusters": clusters,
+        "rejected_tracks": rejected_sorted,
+        "rejected_summary": rejected_summary,
+        **base_meta,
+    }

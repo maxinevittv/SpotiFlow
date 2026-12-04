@@ -34,3 +34,20 @@ def test_api_status_and_config_isolated(tmp_path, monkeypatch):
         )
         assert r_cfg.status_code == 200
         assert r_cfg.json()["config"]["has_spotify_client_id"] is True
+
+
+def test_insights_endpoint_returns_dna_and_repeats(monkeypatch):
+    def row(tid, pid):
+        return {
+            "id": tid, "uri": f"spotify:track:{tid}", "name": tid, "primary_artist": "A", "artists": ["A"],
+            "playlist_id": pid, "source_playlist_name": pid, "duration_ms": 60000, "release_year": 2020,
+            "artist_genres": [], "artist_tags": [], "track_tags": [],
+        }
+
+    monkeypatch.setattr(db, "get_tracks_for_playlists", lambda ids, *a, **k: [row("x", "P1"), row("x", "P2"), row("y", "P1")])
+    client = TestClient(main.app)
+    res = client.post("/api/insights", json={"playlist_ids": ["P1", "P2"]})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["unique_tracks"] == 2
+    assert [d["id"] for d in body["repeated_tracks"]] == ["x"]
