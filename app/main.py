@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app import clustering, db, discovery, enrichment, mood, spotify
+from app import clustering, db, discovery, enrichment, insights, mood, regions, spotify
 from app.config import RESOURCE_DIR, load_config, save_config
 
 STATIC_DIR = RESOURCE_DIR / "static"
@@ -49,6 +49,7 @@ class AnalyzePayload(BaseModel):
     force_refresh: bool = False
     enrich_bpm: bool = False
     llm_mood: bool = True
+    only_thematic: bool = True
     exclude_presets: list[str] = Field(default_factory=list)
     exclude_keywords: list[str] = Field(default_factory=list)
     allow_overlap: bool = True
@@ -56,9 +57,12 @@ class AnalyzePayload(BaseModel):
     max_tracks: int | None = Field(default=None, ge=5, le=2000)
     max_duration_minutes: int | None = Field(default=None, ge=10, le=600)
     limit_mode: str = "split"
+    score_threshold: float = Field(default=2.0, ge=0.5, le=3.5)
+    use_artist_rule: bool = True
 
 
 class ReclusterPayload(BaseModel):
+    only_thematic: bool = True
     playlist_ids: list[str] = Field(min_length=1)
     mode: str = "ai_vibes"
     num_clusters: int = Field(default=8, ge=2, le=20)
@@ -70,7 +74,8 @@ class ReclusterPayload(BaseModel):
     max_tracks: int | None = Field(default=None, ge=5, le=2000)
     max_duration_minutes: int | None = Field(default=None, ge=10, le=600)
     limit_mode: str = "split"
-
+    score_threshold: float = Field(default=2.0, ge=0.5, le=3.5)
+    use_artist_rule: bool = True
 
 class TagsLookupPayload(BaseModel):
     playlist_ids: list[str] = Field(default_factory=list)
@@ -142,6 +147,19 @@ class BanPayload(BaseModel):
     track_id: str = Field(min_length=1)
     bucket_key: str = Field(min_length=1)
 
+class InsightsPayload(BaseModel):
+    playlist_ids: list[str] = Field(min_length=1)
+
+
+class CountriesPayload(BaseModel):
+    playlist_ids: list[str] = Field(min_length=1)
+    force_refresh: bool = False
+
+
+class PinPayload(BaseModel):
+    target_type: str = Field(default="track", pattern="^(track|artist)$")
+    target_key: str = Field(min_length=1)
+    bucket_key: str = Field(min_length=1)
 
 @app.get("/")
 async def index():
@@ -166,7 +184,8 @@ async def get_status():
         },
         "playlists_count": len(playlists),
         "exclusion_presets": clustering.list_exclusion_presets(),
-        "feedback_count": db.count_track_bans(),
+        "buckets": clustering.list_buckets(),
+        "feedback_count": db.count_track_bans() + db.count_pins(),
     }
 
 
@@ -241,12 +260,12 @@ async def import_exportify(payload: ExportifyImportPayload):
     all_rows: dict[str, dict] = {}
     for f in payload.files:
         for row in enrichment.parse_exportify_csv(f.content):
-            tid = row["id"]
-            if tid not in all_rows:
-                all_rows[tid] = row
-            else:
-                merged_tags = list(dict.fromkeys((all_rows[tid].get("tags") or []) + (row.get("tags") or [])))
-                all_rows[tid]["tags"] = merged_tags
+            prev = all_rows.setdefault(row["id"], row)
+            if prev is not row:  # ten sam utwór w kilku plikach — uzupełniamy braki
+                for k, v in row.items():
+                    if prev.get(k) in (None, "", []) and v not in (None, "", []):
+                        prev[k] = v
+                prev["tags"] = list(dict.fromkeys((prev.get("tags") or []) + (row.get("tags") or [])))
     if not all_rows:
         raise HTTPException(status_code=400, detail="Nie znaleziono prawidłowych utworów w przesłanych plikach CSV.")
     stats = db.save_exportify_rows(list(all_rows.values()))
@@ -266,6 +285,10 @@ async def _cluster_with_mode(
     max_duration_minutes: int | None,
     limit_mode: str,
     bans: dict[str, set[str]],
+    only_thematic: bool = False,
+    score_threshold: float = 2.0, 
+    use_artist_rule: bool = True, 
+    pins: tuple[dict[str, str], dict[str, str]] | None = None,
 ) -> dict:
     cfg = load_config()
     ai_note: str | None = None
@@ -290,6 +313,7 @@ async def _cluster_with_mode(
                     existing_playlist_names=existing_names,
                     target_count=num_clusters,
                     allow_overlap=allow_overlap,
+                    only_thematic=only_thematic,
                     api_key=cfg.llm_api_key,
                     model=cfg.llm_model,
                     base_url=cfg.llm_base_url,
@@ -312,6 +336,10 @@ async def _cluster_with_mode(
                     max_duration_minutes=max_duration_minutes,
                     limit_mode=limit_mode,
                     allow_overlap=allow_overlap,
+                    only_thematic=only_thematic,
+                    score_threshold=score_threshold, 
+                    use_artist_rule=use_artist_rule, 
+                    micro_summaries=micro_summaries,
                 )
 
     effective_mode = "vibes" if mode == "ai_vibes" else mode
@@ -328,6 +356,10 @@ async def _cluster_with_mode(
         max_duration_minutes=max_duration_minutes,
         limit_mode=limit_mode,
         bans=bans,
+        only_thematic=only_thematic,
+        score_threshold=score_threshold, 
+        use_artist_rule=use_artist_rule, 
+        pins=pins
     )
     if ai_note:
         result["ai_note"] = ai_note
@@ -420,6 +452,10 @@ async def _run_analyze_job(job_id: str, payload: AnalyzePayload) -> None:
             max_duration_minutes=payload.max_duration_minutes,
             limit_mode=payload.limit_mode,
             bans=db.get_track_bans(),
+            only_thematic=payload.only_thematic,
+            score_threshold=payload.score_threshold,
+            use_artist_rule=payload.use_artist_rule,
+            pins=db.get_pins(),
         )
         result["enrichment_stats"] = enrich_stats
         result["mood_stats"] = mood_stats
@@ -491,7 +527,51 @@ async def recluster_cached(payload: ReclusterPayload):
         max_duration_minutes=payload.max_duration_minutes,
         limit_mode=payload.limit_mode,
         bans=db.get_track_bans(),
+        only_thematic=payload.only_thematic,
+        score_threshold=payload.score_threshold,
+        use_artist_rule=payload.use_artist_rule,
+        pins=db.get_pins(),
     )
+
+
+@app.post("/api/insights")
+async def library_insights(payload: InsightsPayload):
+    """Audio DNA biblioteki + utwory powtarzające się w playlistach (z pominięciem wykluczeń i progów)."""
+    rows = db.get_tracks_for_playlists(payload.playlist_ids)
+    if not rows:
+        raise HTTPException(
+            status_code=400,
+            detail="Brak pobranych utworów dla wybranych playlist. Najpierw kliknij Analizuj.",
+        )
+    keys = {(r.get("primary_artist") or "").strip().lower() for r in rows} - {""}
+    result = insights.compute_library_insights(rows, db.get_artist_regions(keys))
+    result["repeated_tracks"] = insights.find_repeated_tracks(rows)
+    return result
+
+
+@app.post("/api/insights/countries")
+async def label_artist_countries(payload: CountriesPayload):
+    """Rozpoznaje kraj pochodzenia wykonawców przez LLM (tylko tych, których jeszcze nie znamy)."""
+    cfg = load_config()
+    if not cfg.llm_api_key:
+        raise HTTPException(status_code=400, detail="Rozpoznawanie krajów wymaga klucza API modelu AI (Ustawienia).")
+    rows = db.get_tracks_for_playlists(payload.playlist_ids)
+    if not rows:
+        raise HTTPException(status_code=400, detail="Brak pobranych utworów. Najpierw kliknij Analizuj.")
+    artists: dict[str, dict] = {}
+    for r in rows:
+        name = (r.get("primary_artist") or "").strip()
+        key = name.lower()
+        if key and key not in artists:
+            artists[key] = {"name": name, "genres": list(r.get("artist_genres") or [])[:3]}
+    cached = {} if payload.force_refresh else db.get_artist_regions(artists)
+    # artyści, których model wcześniej pominął, nie mają wpisu — dostaną kolejną próbę
+    targets = [a for k, a in artists.items() if k not in cached]
+    stats = await regions.label_artists_with_llm(
+        targets, cfg.llm_api_key, model=cfg.llm_model, base_url=cfg.llm_base_url
+    )
+    stats["total_artists"] = len(artists)
+    return stats
 
 
 @app.post("/api/clusters/name")
@@ -520,12 +600,19 @@ async def generate_names_for_clusters(payload: NameClustersPayload):
 async def ban_track_from_bucket(payload: BanPayload):
     """Zapamiętuje, że utwór nie pasuje do danej grupy — kolejne analizy go tam nie wstawią."""
     db.add_track_ban(payload.track_id, payload.bucket_key)
-    return {"ok": True, "feedback_count": db.count_track_bans()}
+    return {"ok": True, "feedback_count": db.count_track_bans() + db.count_pins()}
+
+
+@app.post("/api/feedback/pin")
+async def pin_track_or_artist(payload: PinPayload):
+    """Zapamiętuje ręczne przypisanie utworu lub artysty do wybranego koszyka."""
+    db.add_pin(payload.target_type, payload.target_key, payload.bucket_key)
+    return {"ok": True, "feedback_count": db.count_track_bans() + db.count_pins()}
 
 
 @app.post("/api/feedback/clear")
 async def clear_feedback():
-    removed = db.clear_track_bans()
+    removed = db.clear_track_bans() + db.clear_pins()
     return {"ok": True, "removed": removed, "feedback_count": 0}
 
 
@@ -600,3 +687,4 @@ async def get_track_preview(track_id: str, playlist_id: str | None = Query(defau
 
     preview_url = await enrichment.fetch_lazy_track_preview(target)
     return {"track_id": track_id, "preview_url": preview_url}
+

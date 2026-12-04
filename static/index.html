@@ -134,7 +134,7 @@
 
               <label id="num-clusters-wrap" class="select-group hidden">
                 <span>Liczba playlist:</span>
-                <input id="num-clusters" type="number" min="3" max="18" value="8" />
+                <input id="num-clusters" type="number" min="3" max="20" value="10" />
               </label>
 
               <label class="checkbox-inline" title="Domyślnie pobieramy gatunki artystów (ok. 15 sek.). Zaznacz, by pobrać też BPM każdego utworu.">
@@ -155,6 +155,21 @@
               <label class="select-group" title="Minimalna liczba utworów, żeby utworzyć playlistę (mniejsze grupy zostaną połączone lub pominięte)">
                 <span>Min. utworów:</span>
                 <input id="opt-min-tracks" type="number" min="1" max="500" value="30" style="width: 90px;" />
+              </label>
+
+              <label class="checkbox-inline" title="Pomija zbiorcze grupy typu „Różne / Inne / Brak tagów” i zostawia wyłącznie spójne playlisty tematyczne.">
+                <input id="opt-only-thematic" type="checkbox" checked />
+                <span>Tylko playlisty tematyczne (bez „Różne”)</span>
+              </label>
+
+              <label class="select-group" title="Niższy próg odzyskuje więcej odrzuconych utworów (w trybie AI dociąga pominięte mikro-grupy, w trybach offline obniża wymagany wynik).">
+                <span>Czułość progu: <strong id="opt-threshold-val">2.0</strong></span>
+                <input id="opt-threshold" type="range" min="0.5" max="3.0" step="0.1" value="2.0" style="width: 110px;" />
+              </label>
+
+              <label class="checkbox-inline" title="Jeśli większość utworów artysty trafiła do jednej playlisty, jego odrzucone utwory automatycznie do niej dołączają.">
+                <input id="opt-artist-rule" type="checkbox" checked />
+                <span>Reguła artysty</span>
               </label>
 
               <label class="select-group">
@@ -225,6 +240,7 @@
                 <input id="opt-public-playlists" type="checkbox" />
                 <span>Playlisty publiczne</span>
               </label>
+              <button id="btn-export-master-csv" class="btn btn-secondary btn-sm" title="Jeden plik CSV ze wszystkimi unikalnymi utworami z analizy i pełnymi danymi (Exportify + oceny SpotiFlow)">📥 Master CSV</button>
               <button id="btn-save-selected-clusters" class="btn btn-primary">
                 💾 Zapisz zaznaczone na Spotify (<span id="checked-clusters-count">0</span>)
               </button>
@@ -252,7 +268,81 @@
           </div>
 
           <div id="clusters-grid" class="clusters-grid"></div>
-        </section>
+          <div id="rejected-panel" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h3>🔍 Dlaczego odrzucone? (<span id="rejected-total-count">0</span>)</h3>
+                <p id="coverage-note" class="muted"></p>
+                <p id="threshold-preview-note" class="muted hidden"></p>
+              </div>
+              <div class="btn-group">
+                <button id="btn-export-missing-audio" class="btn btn-secondary btn-sm hidden" title="Lista utworów bez danych audio — wgraj te playlisty z Exportify">📥 Brakujące dane audio CSV</button>
+                <button id="btn-export-rejected-csv" class="btn btn-secondary btn-sm">📥 Odrzucone CSV</button>
+                <button id="btn-toggle-rejected" class="btn btn-ghost btn-sm">Pokaż</button>
+              </div>
+            </div>
+
+            <div class="coverage-bar-wrap">
+              <div class="progress-track">
+                <div id="coverage-bar-fill" class="progress-fill"></div>
+              </div>
+            </div>
+
+            <div id="rejected-body" class="hidden">
+              <div id="rejected-reason-chips" class="exclude-chips" style="margin-top: 14px;"></div>
+              <div class="rejected-filters-row">
+                <input id="rejected-search" type="text" placeholder="Filtruj po artyście lub tytule..." />
+                <label class="checkbox-inline">
+                  <input id="rejected-only-no-audio" type="checkbox" />
+                  <span>Tylko bez danych audio (Exportify)</span>
+                </label>
+              </div>
+              <div id="rejected-list" class="rejected-list"></div>
+              <div id="rejected-more-wrap" class="discover-more-wrap hidden">
+                <button id="btn-rejected-more" class="btn btn-secondary btn-sm">Pokaż kolejne 100</button>
+              </div>
+            </div>
+          </div>
+        
+          <div id="bridge-panel" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h3>👯 Duplikaty i utwory-pomosty (<span id="bridge-count">0</span>)</h3>
+                <p class="muted">Utwory, które powtarzają się w Twoich playlistach (bez Polubionych). Nic nie jest usuwane ze Spotify.</p>
+              </div>
+              <div class="btn-group">
+                <button id="btn-export-dups-csv" class="btn btn-secondary btn-sm">📥 Duplikaty CSV</button>
+                <button id="btn-toggle-bridge" class="btn btn-ghost btn-sm">Pokaż</button>
+              </div>
+            </div>
+            <div id="bridge-body" class="hidden">
+              <div class="rejected-filters-row">
+                <label class="checkbox-inline">
+                  <span>Pomost = utwór w co najmniej</span>
+                  <select id="bridge-min-playlists">
+                    <option value="2">2 playlistach</option>
+                    <option value="3">3 playlistach</option>
+                    <option value="4">4 playlistach</option>
+                    <option value="5">5 playlistach</option>
+                  </select>
+                </label>
+                <button id="btn-create-bridge-playlist" class="btn btn-primary btn-sm">👯 Utwórz playlistę z pomostów</button>
+              </div>
+              <div id="bridge-list" class="rejected-list"></div>
+            </div>
+          </div>
+
+          <div id="insights-panel" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h3>📊 Audio DNA Twojej biblioteki</h3>
+                <p id="insights-time" class="muted"></p>
+              </div>
+              <button id="btn-toggle-insights" class="btn btn-ghost btn-sm">Pokaż</button>
+            </div>
+            <div id="insights-body" class="hidden"></div>
+          </div>
+</section>
       </div>
 
       <!-- TAB 2: DISCOVER -->

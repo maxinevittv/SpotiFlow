@@ -12,6 +12,14 @@ const state = {
   pollTimer: null,
   lastDiscoverSeedArtists: null,
   lastDiscoverSeedTrackIds: [],
+  rejectedTracks: [],
+  rejectedSummary: {},
+  dataCoverage: null,
+  rejectedFilterReason: "all",
+  rejectedFilterQuery: "",
+  rejectedOnlyNoAudio: false,
+  rejectedShownLimit: 100,
+  buckets: { vibes: [], moods: [] },
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -46,6 +54,38 @@ async function init() {
 }
 
 function bindEvents() {
+  $("#opt-threshold")?.addEventListener("input", (ev) => {
+    const val = Number(ev.target.value);
+    $("#opt-threshold-val").textContent = val.toFixed(1);
+    updateThresholdPreview();
+  });
+  $("#btn-toggle-rejected")?.addEventListener("click", () => {
+    const body = $("#rejected-body");
+    body.classList.toggle("hidden");
+    $("#btn-toggle-rejected").textContent = body.classList.contains("hidden") ? "Pokaż" : "Ukryj";
+    if (!body.classList.contains("hidden")) renderRejectedList();
+  });
+  $("#rejected-search")?.addEventListener("input", (ev) => {
+    state.rejectedFilterQuery = ev.target.value.trim().toLowerCase();
+    state.rejectedShownLimit = 100;
+    renderRejectedList();
+  });
+  $("#rejected-only-no-audio")?.addEventListener("change", (ev) => {
+    state.rejectedOnlyNoAudio = ev.target.checked;
+    state.rejectedShownLimit = 100;
+    renderRejectedList();
+  });
+  $("#btn-rejected-more")?.addEventListener("click", () => {
+    state.rejectedShownLimit += 100;
+    renderRejectedList();
+  });
+  $("#btn-export-rejected-csv")?.addEventListener("click", downloadRejectedCsv);
+  $("#btn-toggle-insights")?.addEventListener("click", () => toggleBody("#insights-body", "#btn-toggle-insights"));
+  $("#btn-toggle-bridge")?.addEventListener("click", () => toggleBody("#bridge-body", "#btn-toggle-bridge"));
+  $("#bridge-min-playlists")?.addEventListener("change", renderBridgePanel);
+  $("#btn-export-dups-csv")?.addEventListener("click", downloadDuplicatesCsv);
+  $("#btn-create-bridge-playlist")?.addEventListener("click", createBridgePlaylist);
+  $("#btn-export-missing-audio")?.addEventListener("click", downloadMissingAudioCsv);
   $("#exportify-files")?.addEventListener("change", handleExportifyUpload);
   $("#btn-copy-redirect").addEventListener("click", () => {
     navigator.clipboard.writeText($("#redirect-uri-text").textContent);
@@ -135,6 +175,7 @@ function bindEvents() {
     $("#duplicates-list").classList.toggle("hidden");
   });
 
+  $("#btn-export-master-csv")?.addEventListener("click", downloadMasterCsv);
   $("#btn-discover")?.addEventListener("click", () => runDiscover(null));
   $("#btn-discover-more")?.addEventListener("click", () =>
     runDiscover(state.lastDiscoverSeedArtists, true)
@@ -188,6 +229,7 @@ async function refreshStatus() {
   const status = await api("/api/status");
   state.status = status;
   state.exclusionPresets = status.exclusion_presets || [];
+  state.buckets = status.buckets || { vibes: [], moods: [] };
   setFeedbackCount(status.feedback_count || 0);
   $("#redirect-uri-text").textContent = status.config.redirect_uri;
 
@@ -257,6 +299,9 @@ function getGroupingOptions() {
     max_tracks: maxTracksVal ? Number(maxTracksVal) : null,
     max_duration_minutes: maxMinutesVal ? Number(maxMinutesVal) : null,
     limit_mode: $("#opt-limit-mode")?.value || "split",
+    only_thematic: Boolean($("#opt-only-thematic")?.checked),
+    score_threshold: Number($("#opt-threshold")?.value || 2.0),
+    use_artist_rule: Boolean($("#opt-artist-rule")?.checked),
   };
 }
 
@@ -586,6 +631,11 @@ function applyClusterResult(result) {
   if (result.ai_note) toast(result.ai_note, true);
   state.clusters = result.clusters || [];
   state.duplicates = result.duplicates || null;
+  state.rejectedTracks = result.rejected_tracks || [];
+  state.rejectedSummary = result.rejected_summary || {};
+  state.dataCoverage = result.data_coverage || null;
+  state.rejectedFilterReason = "all";
+  state.rejectedShownLimit = 100;
   state.checkedClusters = new Set(state.clusters.map((c) => c.cluster_id));
 
   if (Array.isArray(result.available_tags)) {
@@ -603,7 +653,7 @@ function applyClusterResult(result) {
   }
 
   if ((result.skipped_small_count || 0) > 0) {
-    toast(`Pominięto ${result.skipped_small_count} pojedynczych utworów poniżej minimum (${$("#opt-min-tracks")?.value || 30}).`);
+    toast(`Pominięto ${result.skipped_small_count} utworów poza grupami tematycznymi lub poniżej minimum (${$("#opt-min-tracks")?.value || 30}).`);
   }
 
   const dupPanel = $("#duplicates-panel");
@@ -620,8 +670,32 @@ function applyClusterResult(result) {
     dupPanel.classList.add("hidden");
   }
 
-  renderClusters();
+renderClusters();
+renderRejectedPanel();
+loadInsights();
+updateThresholdPreview();
 }
+
+function updateThresholdPreview() {
+  const noteEl = $("#threshold-preview-note");
+  if (!noteEl) return;
+  const val = Number($("#opt-threshold")?.value || 2.0);
+  const lowScore = state.rejectedTracks.filter((t) => t.reason_code === "low_score" && t.best_score !== null);
+  if (lowScore.length === 0) {
+    if (val < 2.0 && state.rejectedTracks.some((t) => t.reason_code === "ai_unassigned")) {
+      noteEl.textContent = `💡 Przy progu ${val.toFixed(1)} kliknij „⚡ Przelicz układ natychmiast”, aby dociągnąć pominięte przez AI spójne mikro-grupy.`;
+      noteEl.classList.remove("hidden");
+    } else {
+      noteEl.classList.add("hidden");
+    }
+    return;
+  }
+  const rescued = lowScore.filter((t) => t.best_score >= val).length;
+  noteEl.textContent = `🎚️ Podgląd progu ${val.toFixed(1)}: odzyskasz ${rescued} z ${lowScore.length} utworów poniżej progu (kliknij „⚡ Przelicz układ natychmiast”).`;
+  noteEl.classList.remove("hidden");
+  
+}
+
 
 function formatDuration(ms) {
   if (!ms) return "";
@@ -1191,20 +1265,59 @@ function csvEscape(val) {
   return `"${s.replaceAll('"', '""')}"`;
 }
 
-function downloadClusterCsv(cluster) {
-  const header = ["Wykonawca", "Tytuł", "Płyta", "Rok wydania", "Genre"];
-  const rows = cluster.tracks.map((t) => [
-    t.primary_artist || (t.artists || []).join(", "),
-    t.name || "",
-    t.album_name || "",
-    t.release_year || "",
-    (t.tags || []).join(" / "),
-  ]);
-  const csvBody = [header, ...rows].map((row) => row.map(csvEscape).join(",")).join("\r\n");
-  const blob = new Blob(["\uFEFF" + csvBody], { type: "text/csv;charset=utf-8;" });
+// Kolumny eksportu. Nagłówki odpowiadają Exportify, więc plik można wczytać z powrotem ("Wgraj CSV z Exportify").
+// „Valence/Energy" to surowe dane ze Spotify; nasz końcowy wynik (z oceną AI) jest w osobnych kolumnach.
+const CSV_COLUMNS = [
+  ["Track URI", (t) => t.uri || (t.id ? `spotify:track:${t.id}` : "")],
+  ["ISRC", (t) => t.isrc],
+  ["Tytuł", (t) => t.name],
+  ["Główny wykonawca", (t) => t.primary_artist || (t.artists || [])[0]],
+  ["Wszyscy wykonawcy", (t) => (t.artists || []).join("; ")],
+  ["Album", (t) => t.album_name],
+  ["Rok wydania", (t) => t.release_year],
+  ["Czas trwania (ms)", (t) => t.duration_ms],
+  ["Czas trwania (min:sek)", (t) => formatMsToMinutes(t.duration_ms)],
+  ["Popularność", (t) => t.popularity],
+  ["Explicit", (t) => (t.explicit === null || t.explicit === undefined ? "" : t.explicit ? "true" : "false")],
+  ["Wytwórnia", (t) => t.label],
+  ["Tempo (BPM)", (t) => t.bpm],
+  ["Valence (Nastrój)", (t) => t.spotify_valence],
+  ["Energy (Energia)", (t) => t.spotify_energy],
+  ["Danceability (Taneczność)", (t) => t.danceability],
+  ["Acousticness (Akustyczność)", (t) => t.acousticness],
+  ["Instrumentalness (Instrumentalność)", (t) => t.instrumentalness],
+  ["Speechiness (Mowność)", (t) => t.speechiness],
+  ["Liveness (Na żywo)", (t) => t.liveness],
+  ["Loudness (Głośność dB)", (t) => t.loudness],
+  ["Key (Tonacja)", (t) => t.key],
+  ["Mode (Tryb)", (t) => t.mode],
+  ["Time Signature (Metrum)", (t) => t.time_signature],
+  ["Gatunki (Genres)", (t) => (t.genres_all && t.genres_all.length ? t.genres_all : t.tags || []).join(", ")],
+  ["Nastrój końcowy (0-1)", (t) => t.valence],
+  ["Energia końcowa (0-1)", (t) => t.energy],
+  ["Źródło nastroju", (t) => t.mood_source],
+  ["Playlisty źródłowe", (t) => (t.source_playlists || []).join("; ")],
+];
+
+function formatMsToMinutes(ms) {
+  if (!ms) return "";
+  const totalSec = Math.floor(ms / 1000);
+  const m = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${m}:${sec < 10 ? "0" : ""}${sec}`;
+}
+
+function tracksToCsv(tracks) {
+  const header = CSV_COLUMNS.map(([name]) => name);
+  const rows = tracks.map((t) => CSV_COLUMNS.map(([, get]) => get(t)));
+  return [header, ...rows].map((row) => row.map(csvEscape).join(";")).join("\r\n");
+}
+
+function saveCsv(fileBaseName, tracks) {
+  const blob = new Blob(["\uFEFF" + tracksToCsv(tracks)], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  const safeName = (cluster.title || "playlista").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 60);
+  const safeName = (fileBaseName || "playlista").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 80);
   a.href = url;
   a.download = `${safeName}.csv`;
   document.body.appendChild(a);
@@ -1213,4 +1326,551 @@ function downloadClusterCsv(cluster) {
   URL.revokeObjectURL(url);
 }
 
-init();
+function downloadClusterCsv(cluster) {
+  saveCsv(cluster.title || "playlista", cluster.tracks || []);
+}
+
+function downloadMasterCsv() {
+  const seen = new Set();
+  const all = [];
+  for (const c of state.clusters) {
+    for (const t of c.tracks || []) {
+      if (!seen.has(t.id)) {
+        seen.add(t.id);
+        all.push(t);
+      }
+    }
+  }
+  if (!all.length) {
+    toast("Brak utworów do wyeksportowania — najpierw uruchom analizę.", true);
+    return;
+  }
+  saveCsv(`SpotiFlow_Master_Biblioteka_${all.length}_utworow`, all);
+  toast(`Wyeksportowano Master CSV: ${all.length} utworów ze wszystkimi danymi.`);
+}
+
+// --- Panel „Dlaczego odrzucone?” + Pokrycie danymi -----------------------------------------------
+
+const REJECTED_REASON_LABELS = {
+  all: "Wszystkie",
+  low_score: "🐾 Sieroty (poniżej progu)",
+  small_cluster: "🧩 Za mała grupa",
+  no_data: "❔ Brak tagów",
+  excluded: "🚫 Wykluczone",
+  ai_unassigned: "🤖 Pominięte przez AI",
+  trimmed: "✂️ Przycięte limitem",
+};
+
+function renderRejectedPanel() {
+  const panel = $("#rejected-panel");
+  if (!panel) return;
+  const cov = state.dataCoverage;
+  const totalRej = state.rejectedTracks.length;
+  const hasAnything = totalRej > 0 || (cov && cov.missing_audio > 0);
+  panel.classList.toggle("hidden", !hasAnything);
+  if (!hasAnything) return;
+
+  $("#rejected-total-count").textContent = totalRej;
+
+  if (cov) {
+    $("#coverage-note").textContent =
+      `📊 Pokrycie danymi audio z Exportify: ${cov.with_audio} z ${cov.total_unique} unikalnych utworów (${cov.audio_pct}%). ` +
+      (cov.missing_audio > 0
+        ? `Brakuje danych dla ${cov.missing_audio} utworów — możesz wyeksportować listę i dograć je z Exportify.`
+        : "Wszystkie utwory mają pełne dane audio!");
+    $("#coverage-bar-fill").style.width = `${cov.audio_pct}%`;
+    $("#btn-export-missing-audio")?.classList.toggle("hidden", cov.missing_audio === 0);
+  }
+
+  $("#btn-export-rejected-csv")?.classList.toggle("hidden", totalRej === 0);
+  renderRejectedReasonChips();
+  if (!$("#rejected-body").classList.contains("hidden")) {
+    renderRejectedList();
+  }
+}
+
+function renderRejectedReasonChips() {
+  const box = $("#rejected-reason-chips");
+  if (!box) return;
+  box.innerHTML = "";
+
+  const order = ["all", "low_score", "small_cluster", "no_data", "excluded", "ai_unassigned", "trimmed"];
+  for (const code of order) {
+    const count = code === "all" ? state.rejectedTracks.length : (state.rejectedSummary[code] || 0);
+    if (code !== "all" && count === 0) continue;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `tag-suggestion-chip ${state.rejectedFilterReason === code ? "active" : ""}`;
+    btn.textContent = `${REJECTED_REASON_LABELS[code] || code} (${count})`;
+    btn.addEventListener("click", () => {
+      state.rejectedFilterReason = code;
+      state.rejectedShownLimit = 100;
+      renderRejectedReasonChips();
+      renderRejectedList();
+    });
+    box.appendChild(btn);
+  }
+}
+
+function getFilteredRejectedTracks() {
+  return state.rejectedTracks.filter((t) => {
+    if (state.rejectedFilterReason !== "all" && t.reason_code !== state.rejectedFilterReason) {
+      return false;
+    }
+    if (state.rejectedOnlyNoAudio && t.has_audio) {
+      return false;
+    }
+    if (state.rejectedFilterQuery) {
+      const hay = `${t.name} ${t.primary_artist} ${t.album_name || ""} ${t.reason_label || ""}`.toLowerCase();
+      if (!hay.includes(state.rejectedFilterQuery)) return false;
+    }
+    return true;
+  });
+}
+
+function renderRejectedList() {
+  const listEl = $("#rejected-list");
+  if (!listEl) return;
+  const filtered = getFilteredRejectedTracks();
+  const shown = filtered.slice(0, state.rejectedShownLimit);
+  listEl.innerHTML = "";
+
+  if (shown.length === 0) {
+    listEl.innerHTML = `<p class="muted">Brak odrzuconych utworów dla wybranych filtrów.</p>`;
+    $("#rejected-more-wrap")?.classList.add("hidden");
+    return;
+  }
+
+  for (const t of shown) {
+    const row = document.createElement("div");
+    row.className = "rejected-row";
+    const pillClass = t.reason_code === "excluded" ? "" : (t.reason_code === "no_data" ? "warn" : "neutral");
+    const nearHtml = (t.top_candidates || []).length
+      ? `<div class="near-buckets">Najbliżej: ${t.top_candidates
+          .map((c) => `${escapeHtml(c.title)} (${c.score.toFixed(2)})`)
+          .join(" · ")}</div>`
+      : "";
+    const noAudioHtml = !t.has_audio
+      ? `<span class="reason-pill warn" title="Ten utwór nie ma danych z Exportify">⚠️ brak danych audio</span>`
+      : "";
+    const tagsHtml = (t.tags || []).length
+      ? `<span class="reason-pill neutral">${escapeHtml(t.tags.slice(0, 3).join(", "))}</span>`
+      : "";
+
+    const pinHtml = t.reason_code !== "excluded" && (state.clusters.length || getPinOnlyBuckets().length)
+      ? `<div class="btn-group" style="align-items:center;">
+          <select class="move-select pin-bucket-select" title="Wybierz grupę, do której dodać utwór">
+            <option value="">📌 Dodaj do grupy...</option>
+            ${buildAssignOptionsHtml()}
+          </select>
+          <button class="btn btn-ghost btn-sm btn-pin-artist" title="Dodaj wszystkie odrzucone utwory tego artysty do wybranej grupy">👤 Artysta</button>
+        </div>`
+      : "";
+
+    row.innerHTML = `
+      <img src="${t.image_url || ""}" alt="" />
+      <div class="rejected-meta">
+        <div class="track-name">${escapeHtml(t.name)}</div>
+        <div class="track-artist">${escapeHtml(t.primary_artist)}${t.release_year ? ` • ${t.release_year}` : ""}${t.bpm ? ` • ${t.bpm} BPM` : ""}</div>
+        <div class="rejected-badges">
+          <span class="reason-pill ${pillClass}">${escapeHtml(t.reason_label)}</span>
+          ${noAudioHtml}
+          ${tagsHtml}
+        </div>
+        ${nearHtml}
+      </div>
+      ${pinHtml}
+      <button class="btn btn-ghost btn-sm btn-preview" title="Odsłuchaj 30s">▶</button>
+    `;
+    row.querySelector(".btn-preview").addEventListener("click", () => playPreview(t));
+    const pinSel = row.querySelector(".pin-bucket-select");
+    pinSel?.addEventListener("change", async (ev) => {
+      const target = ev.target.value;
+      if (!target) return;
+      await assignRejected("track", t, target);
+    });
+    row.querySelector(".btn-pin-artist")?.addEventListener("click", async () => {
+      const target = pinSel?.value;
+      if (!target) {
+        toast("Najpierw wybierz grupę z listy obok.", true);
+        return;
+      }
+      await assignRejected("artist", t, target);
+    });
+    listEl.appendChild(row);
+  }
+
+  const remaining = filtered.length - shown.length;
+  const moreWrap = $("#rejected-more-wrap");
+  if (moreWrap) {
+    moreWrap.classList.toggle("hidden", remaining <= 0);
+    if (remaining > 0) {
+      $("#btn-rejected-more").textContent = `Pokaż kolejne ${Math.min(100, remaining)} (zostało ${remaining})`;
+    }
+  }
+}
+
+function downloadRawCsv(fileBaseName, header, rows) {
+  const csvBody = [header, ...rows].map((row) => row.map(csvEscape).join(";")).join("\r\n");
+  const blob = new Blob(["\uFEFF" + csvBody], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const safeName = (fileBaseName || "raport").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 80);
+  a.href = url;
+  a.download = `${safeName}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function downloadRejectedCsv() {
+  const items = getFilteredRejectedTracks();
+  if (!items.length) {
+    toast("Brak odrzuconych utworów do wyeksportowania.", true);
+    return;
+  }
+  const header = [
+    "Track URI", "Tytuł", "Wykonawca", "Album", "Rok wydania",
+    "Powód odrzucenia", "Kod powodu", "Najlepszy wynik", "Najbliższe koszyki",
+    "Ma dane audio", "Tagi", "Playlisty źródłowe",
+  ];
+  const rows = items.map((t) => [
+    t.uri,
+    t.name,
+    t.primary_artist,
+    t.album_name || "",
+    t.release_year || "",
+    t.reason_label,
+    t.reason_code,
+    t.best_score ?? "",
+    (t.top_candidates || []).map((c) => `${c.title} (${c.score.toFixed(2)})`).join(" | "),
+    t.has_audio ? "tak" : "nie",
+    (t.tags || []).join(", "),
+    (t.source_playlists || []).join("; "),
+  ]);
+  downloadRawCsv(`SpotiFlow_Odrzucone_${items.length}`, header, rows);
+  toast(`Wyeksportowano ${items.length} odrzuconych utworów do CSV.`);
+}
+
+function downloadMissingAudioCsv() {
+  const missing = state.dataCoverage?.missing_audio_tracks || [];
+  if (!missing.length) {
+    toast("Wszystkie utwory mają już dane audio!");
+    return;
+  }
+  const header = ["Track URI", "Tytuł", "Wykonawca", "Album", "Playlisty źródłowe"];
+  const rows = missing.map((t) => [
+    t.uri,
+    t.name,
+    t.primary_artist,
+    t.album_name || "",
+    (t.source_playlists || []).join("; "),
+  ]);
+  downloadRawCsv(`SpotiFlow_Brak_Danych_Audio_${missing.length}`, header, rows);
+  toast(`Wyeksportowano listę ${missing.length} utworów bez danych audio.`);
+}
+
+// Koszyki, które nie mają dziś grupy (np. wszystkie utwory odpadły) — da się do nich tylko przypiąć na przyszłość.
+function getPinOnlyBuckets() {
+  const mode = $("#analyze-mode")?.value;
+  const list = mode === "moods" ? (state.buckets.moods || []) : (mode === "vibes" ? (state.buckets.vibes || []) : []);
+  const present = new Set(state.clusters.map((c) => c.bucket_key).filter(Boolean));
+  return list.filter((b) => !present.has(b.key));
+}
+
+function buildAssignOptionsHtml() {
+  const current = state.clusters
+    .map((c) => `<option value="c:${escapeHtml(c.cluster_id)}">${escapeHtml((c.title || "").slice(0, 28))} (${c.tracks.length})</option>`)
+    .join("");
+  const pinOnly = getPinOnlyBuckets();
+  const pinOnlyHtml = pinOnly.length
+    ? `<optgroup label="Nowa grupa (po przeliczeniu)">${pinOnly
+        .map((b) => `<option value="b:${escapeHtml(b.key)}">${escapeHtml(b.title.slice(0, 28))}</option>`)
+        .join("")}</optgroup>`
+    : "";
+  return `<optgroup label="Obecne grupy">${current}</optgroup>${pinOnlyHtml}`;
+}
+
+async function persistPin(targetType, targetKey, bucketKey) {
+  const res = await api("/api/feedback/pin", {
+    method: "POST",
+    body: JSON.stringify({ target_type: targetType, target_key: targetKey, bucket_key: bucketKey }),
+  });
+  setFeedbackCount(res.feedback_count);
+}
+
+// Dodaje odrzucony utwór (albo wszystkie odrzucone utwory artysty) do wybranej grupy.
+// „c:<id>" = obecna grupa: przenosi od razu i, jeśli grupa ma stały klucz, zapamiętuje pinezkę.
+// „b:<klucz>" = koszyk bez grupy: tylko pinezka, zadziała po „⚡ Przelicz układ natychmiast".
+async function assignRejected(targetType, track, target) {
+  const artistLow = (track.primary_artist || "").trim().toLowerCase();
+  const movers = targetType === "artist"
+    ? state.rejectedTracks.filter((r) => (r.primary_artist || "").trim().toLowerCase() === artistLow)
+    : [track];
+  const label = targetType === "artist" ? `artystę „${track.primary_artist}” (${movers.length} utw.)` : `utwór „${track.name}”`;
+  const [kind, ref] = [target.slice(0, 1), target.slice(2)];
+
+  try {
+    if (kind === "b") {
+      await persistPin(targetType, targetType === "artist" ? track.primary_artist : track.id, ref);
+      toast(`📌 Zapamiętano: ${label}. Kliknij „⚡ Przelicz układ natychmiast”, żeby utworzyć grupę.`);
+      return;
+    }
+    const cluster = state.clusters.find((c) => c.cluster_id === ref);
+    if (!cluster) {
+      toast("Nie znaleziono wybranej grupy — przelicz układ i spróbuj ponownie.", true);
+      return;
+    }
+    let remembered = false;
+    if (cluster.bucket_key) {
+      await persistPin(targetType, targetType === "artist" ? track.primary_artist : track.id, cluster.bucket_key);
+      remembered = true;
+    }
+    const have = new Set(cluster.tracks.map((x) => x.id));
+    for (const m of movers) {
+      if (!have.has(m.id)) cluster.tracks.unshift(m);
+    }
+    const moved = new Set(movers.map((m) => m.id));
+    state.rejectedTracks = state.rejectedTracks.filter((r) => !moved.has(r.id));
+    state.rejectedSummary = {};
+    for (const r of state.rejectedTracks) {
+      state.rejectedSummary[r.reason_code] = (state.rejectedSummary[r.reason_code] || 0) + 1;
+    }
+    renderClusters();
+    renderRejectedPanel();
+    updateThresholdPreview();
+    toast(
+      `Dodano ${label} do „${cluster.title}”. ` +
+        (remembered ? "Zapamiętano na przyszłe przeliczenia." : "Ta grupa nie ma stałego klucza (tryb AI/auto) — przypisanie działa tylko do czasu przeliczenia.")
+    );
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+
+// Start the application after the page markup has been loaded.
+init().catch((error) => {
+  console.error("Nie udało się uruchomić SpotiFlow:", error);
+  const message = error?.message || "Nieznany błąd inicjalizacji.";
+  if (typeof toast === "function" && document.querySelector("#toast-container")) {
+    toast(`Błąd uruchamiania aplikacji: ${message}`, true);
+  }
+});
+
+
+// --- Audio DNA + duplikaty / utwory-pomosty -------------------------------------------------------
+
+function toggleBody(bodySel, btnSel) {
+  const body = $(bodySel);
+  body.classList.toggle("hidden");
+  $(btnSel).textContent = body.classList.contains("hidden") ? "Pokaż" : "Ukryj";
+}
+
+let insightsRequestId = 0;
+
+async function loadInsights() {
+  const ids = Array.from(state.selectedPlaylistIds);
+  if (!ids.length) return;
+  const requestId = ++insightsRequestId;
+  try {
+    const data = await api("/api/insights", { method: "POST", body: JSON.stringify({ playlist_ids: ids }) });
+    if (requestId !== insightsRequestId) return; // przyszła nowsza odpowiedź
+    state.insights = data;
+    renderInsightsPanel();
+    renderBridgePanel();
+  } catch (e) {
+    $("#insights-panel")?.classList.add("hidden");
+    $("#bridge-panel")?.classList.add("hidden");
+  }
+}
+
+function plDays(n) {
+  return n === 1 ? "dzień" : "dni";
+}
+
+function dnaBars(buckets) {
+  return buckets
+    .map(
+      (b) => `<div class="dna-row" title="${b.count} utworów">
+        <span>${escapeHtml(b.label)}</span>
+        <div class="progress-track"><div class="progress-fill" style="width:${b.pct}%"></div></div>
+        <span class="dna-pct">${b.pct}%</span>
+      </div>`
+    )
+    .join("");
+}
+
+function dnaBlock(title, note, inner) {
+  return `<div class="dna-block"><h4>${title}</h4>${note ? `<p class="dna-note">${note}</p>` : ""}${inner}</div>`;
+}
+
+function renderInsightsPanel() {
+  const d = state.insights;
+  const panel = $("#insights-panel");
+  if (!d || !d.unique_tracks) {
+    panel?.classList.add("hidden");
+    return;
+  }
+  panel.classList.remove("hidden");
+
+  const dur = d.duration;
+  const parts = [];
+  if (dur.days > 0) parts.push(`${dur.days} ${plDays(dur.days)}`);
+  parts.push(`${dur.hours} godz.`, `${dur.minutes} min`);
+  const partial = dur.tracks_with_duration < d.unique_tracks ? " (część utworów nie ma podanej długości)" : "";
+  $("#insights-time").textContent =
+    `🎧 ${d.unique_tracks} unikalnych utworów = ${parts.join(", ")} ciągłego grania bez powtórek${partial}.`;
+
+  const moodNote = (measured) =>
+    measured
+      ? `Na podstawie ${measured} z ${d.unique_tracks} utworów (dane audio z Exportify lub ocena AI).`
+      : "Brak danych — wgraj playlisty przez Exportify albo włącz ocenę AI.";
+
+  const mostWanted = (d.most_wanted || []).length
+    ? `<ol class="dna-list">${d.most_wanted
+        .map(
+          (t) =>
+            `<li><strong>${escapeHtml(t.name)}</strong> — ${escapeHtml(t.primary_artist)} <span class="muted">(${t.playlist_count} playlist)</span></li>`
+        )
+        .join("")}</ol>`
+    : `<p class="muted">Żaden utwór nie występuje w więcej niż jednej playliście.</p>`;
+
+  const topArtists = (d.top_artists || []).length
+    ? `<ol class="dna-list">${d.top_artists
+        .map((a) => `<li><strong>${escapeHtml(a.artist)}</strong> <span class="muted">(${a.tracks} utworów)</span></li>`)
+        .join("")}</ol>`
+    : `<p class="muted">Brak danych.</p>`;
+
+  $("#insights-body").innerHTML = `<div class="dna-grid">
+    ${dnaBlock("🎭 Nastrój (valence)", moodNote(d.valence.measured), dnaBars(d.valence.buckets))}
+    ${dnaBlock("⚡ Energia", moodNote(d.energy.measured), dnaBars(d.energy.buckets))}
+    ${dnaBlock("🕰️ Wehikuł czasu", `Rok wydania albumu (${d.decades.with_year} z ${d.unique_tracks} utworów). Składanki i reedycje mogą zawyżać nowsze lata.`, dnaBars(d.decades.buckets))}
+    ${renderCountriesBlock(d.countries)}
+    ${dnaBlock("🏆 Osobisty hymn", "Utwory obecne w największej liczbie Twoich playlist.", mostWanted)}
+    ${dnaBlock("👑 Top 5 artystów", "Według liczby unikalnych utworów.", topArtists)}
+  </div>`;
+}
+
+function bridgeTracks() {
+  const min = Number($("#bridge-min-playlists")?.value || 2);
+  return (state.insights?.repeated_tracks || []).filter((t) => t.playlist_count >= min);
+}
+
+function renderBridgePanel() {
+  const panel = $("#bridge-panel");
+  const all = state.insights?.repeated_tracks || [];
+  panel.classList.toggle("hidden", all.length === 0);
+  if (!all.length) return;
+
+  const bridges = bridgeTracks();
+  $("#bridge-count").textContent = all.length;
+  $("#btn-create-bridge-playlist").disabled = bridges.length === 0;
+  $("#btn-create-bridge-playlist").textContent = `👯 Utwórz playlistę z pomostów (${bridges.length})`;
+  const shown = bridges.slice(0, 100);
+  $("#bridge-list").innerHTML =
+    (shown
+      .map(
+        (t) => `<div class="bridge-row"><strong>${escapeHtml(t.name)}</strong> — ${escapeHtml(t.primary_artist)}
+          <small>${t.playlist_count} playlist · ${t.occurrences}× · ${escapeHtml(t.playlists.join(", "))}</small></div>`
+      )
+      .join("") || `<p class="muted">Żaden utwór nie spełnia tego progu.</p>`) +
+    (bridges.length > shown.length ? `<p class="muted">…i ${bridges.length - shown.length} kolejnych (pełna lista w CSV).</p>` : "");
+}
+
+function downloadDuplicatesCsv() {
+  const rows = state.insights?.repeated_tracks || [];
+  if (!rows.length) {
+    toast("Brak duplikatów do wyeksportowania.", true);
+    return;
+  }
+  const header = ["Tytuł", "Wykonawca", "Liczba wystąpień", "Liczba playlist", "Playlisty", "URI"];
+  const lines = [header, ...rows.map((t) => [t.name, t.primary_artist, t.occurrences, t.playlist_count, t.playlists.join("; "), t.uri])];
+  const csv = lines.map((r) => r.map(csvEscape).join(";")).join("\r\n");
+  const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `SpotiFlow_Duplikaty_${rows.length}_utworow.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  toast(`Wyeksportowano raport duplikatów: ${rows.length} utworów.`);
+}
+
+async function createBridgePlaylist() {
+  const bridges = bridgeTracks();
+  if (!bridges.length) return;
+  const min = Number($("#bridge-min-playlists").value);
+  const btn = $("#btn-create-bridge-playlist");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/playlists/create", {
+      method: "POST",
+      body: JSON.stringify({
+        playlists: [
+          {
+            name: `Pomosty (${min}+ playlist)`,
+            description: `Utwory obecne w co najmniej ${min} Twoich playlistach (${bridges.length} utworów) — stworzone w SpotiFlow`,
+            track_uris: bridges.map((t) => t.uri),
+            public: $("#opt-public-playlists").checked,
+          },
+        ],
+      }),
+    });
+    toast(`Utworzono playlistę z ${bridges.length} utworów-pomostów!`);
+    await loadPlaylists();
+    return res;
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    btn.disabled = bridges.length === 0;
+  }
+}
+
+
+function countryLabel(code) {
+  if (code === "LATAM") return "🌎 Ameryka Łacińska";
+  let name = code;
+  try {
+    name = new Intl.DisplayNames(["pl"], { type: "region" }).of(code) || code;
+  } catch (e) {}
+  const flag = /^[A-Z]{2}$/.test(code)
+    ? String.fromCodePoint(...[...code].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65))
+    : "🏳️";
+  return `${flag} ${name}`;
+}
+
+function renderCountriesBlock(c) {
+  const buckets = c.buckets.map((b) => ({ label: countryLabel(b.code), count: b.count, pct: b.pct }));
+  if (c.other.count > 0) buckets.push({ label: "🌐 Pozostałe kraje", count: c.other.count, pct: c.other.pct });
+  const note = c.known
+    ? `Znany kraj: ${c.known} z ${c.known + c.unknown} utworów (AI: ${c.via_ai}, tagi gatunkowe: ${c.via_tags}).`
+    : "Kraju nie ustalono dla żadnego utworu — użyj przycisku poniżej.";
+  const btn = c.artists_unresolved
+    ? `<button id="btn-label-countries" class="btn btn-secondary btn-sm" onclick="labelCountries()">🤖 Rozpoznaj kraje wykonawców (AI) — ${c.artists_unresolved} do sprawdzenia</button>`
+    : `<p class="dna-note">✅ Wszyscy wykonawcy sprawdzeni.</p>`;
+  return dnaBlock("🌍 Skąd jest Twoja muzyka", note, (buckets.length ? dnaBars(buckets) : "") + btn);
+}
+
+async function labelCountries() {
+  const btn = $("#btn-label-countries");
+  const todo = state.insights?.countries?.artists_unresolved || 0;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = `⏳ Pytam AI o ${todo} wykonawców (ok. ${Math.max(1, Math.ceil(todo / 180))} min)…`;
+  }
+  try {
+    const res = await api("/api/insights/countries", {
+      method: "POST",
+      body: JSON.stringify({ playlist_ids: Array.from(state.selectedPlaylistIds) }),
+    });
+    if (res.error) toast(res.error, true);
+    else toast(`Rozpoznano kraj: ${res.labeled}, nieustalone: ${res.unknown}${res.missing ? `, pominięte przez model: ${res.missing}` : ""}.`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+  await loadInsights();
+}

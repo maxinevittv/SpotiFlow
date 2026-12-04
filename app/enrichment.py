@@ -39,10 +39,14 @@ def clean_track_title(title: str) -> str:
 
 def _parse_float(val: object, lo: float | None = None, hi: float | None = None) -> float | None:
     try:
-        s = str(val or "").strip()
+        s = str(val or "").strip().strip('"')
         if not s:
             return None
+        if "," in s and "." not in s:  # polski Excel: 0,25
+            s = s.replace(",", ".")
         num = float(s)
+        if num != num or num in (float("inf"), float("-inf")):
+            return None
         if lo is not None and num < lo:
             num = lo
         if hi is not None and num > hi:
@@ -80,71 +84,194 @@ def _parse_release_year(rel_date: str) -> int | None:
     return None
 
 
+# Nagłówki kolumn (po normalizacji: małe litery, bez nawiasów) -> pole. Obsługuje oryginalny Exportify
+# (angielski) oraz CSV wyeksportowany ze SpotiFlow (polsko-angielskie nagłówki).
+_CSV_HEADER_ALIASES: dict[str, set[str]] = {
+    "uri": {"track uri", "uri", "spotify uri"},
+    "isrc": {"isrc"},
+    "name": {"track name", "tytuł", "title", "name", "nazwa utworu"},
+    "primary_artist": {"główny wykonawca", "primary artist"},
+    "artists": {"artist names", "artist name s", "wszyscy wykonawcy", "artists", "artist", "wykonawcy", "wykonawca"},
+    "album": {"album name", "album", "płyta", "nazwa albumu"},
+    "year": {"release date", "rok wydania", "release year", "rok", "data wydania"},
+    "duration": {"duration ms", "czas trwania ms", "duration", "czas trwania"},
+    "popularity": {"popularity", "popularność"},
+    "explicit": {"explicit", "wulgarny", "wulgarne"},
+    "tags": {"genres", "gatunki genres", "tags", "gatunki", "genre"},
+    "label": {"record label", "label", "wytwórnia"},
+    "danceability": {"danceability", "danceability taneczność", "taneczność"},
+    "energy": {"energy", "energy energia", "energia"},
+    "key": {"key", "key tonacja", "tonacja"},
+    "loudness": {"loudness", "loudness głośność db", "głośność"},
+    "mode": {"mode", "mode tryb", "tryb"},
+    "speechiness": {"speechiness", "speechiness mowność", "mowność"},
+    "acousticness": {"acousticness", "acousticness akustyczność", "akustyczność"},
+    "instrumentalness": {"instrumentalness", "instrumentalness instrumentalność", "instrumentalność"},
+    "liveness": {"liveness", "liveness na żywo", "na żywo"},
+    "valence": {"valence", "valence nastrój"},
+    "bpm": {"tempo", "tempo bpm", "bpm"},
+    "time_signature": {"time signature", "time signature metrum", "metrum"},
+}
+_TRACK_ID_RE = re.compile(r"spotify:track:([A-Za-z0-9]+)")
+_WRAPPED_LINE_RE = re.compile(r'^\s*"spotify:track:[A-Za-z0-9]+[,;]')
+_ARTIST_SPLIT_RE = re.compile(r"[;\t|]+")
+
+
+def _norm_header(col: object) -> str:
+    s = str(col or "").strip().strip('"').lstrip("\ufeff").lower()
+    s = re.sub(r"[()\[\]]+", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _detect_header_map(cells: list[str]) -> dict[str, int]:
+    mapping: dict[str, int] = {}
+    for idx, col in enumerate(cells):
+        norm = _norm_header(col)
+        for field, aliases in _CSV_HEADER_ALIASES.items():
+            if norm in aliases and field not in mapping:
+                mapping[field] = idx
+                break
+    return mapping
+
+
+def _split_header_line(line: str) -> list[str]:
+    """Nagłówek bywa z doklejonymi średnikami (`...,Time Signature;;;`) albo cały w cudzysłowie."""
+    line = line.strip().lstrip("\ufeff")
+    line = re.sub(r"[;\s]+$", "", line)
+    if line.startswith('"') and line.endswith('"') and line.count('",') == 0:
+        line = line[1:-1].replace('""', '"')
+    commas, semis, tabs = line.count(","), line.count(";"), line.count("\t")
+    delim = ";" if semis > commas and semis >= tabs else ("\t" if tabs > commas else ",")
+    return next(csv.reader([line], delimiter=delim), [])
+
+
+def _rebuild_wrapped_line(line: str) -> list[str]:
+    """Wiersz Exportify zapisany przez Excela jako jedna komórka (z podwojonymi cudzysłowami),
+    której wielu artystów rozsypało się po kolejnych kolumnach (rozdzielonych średnikami).
+    Sklejamy komórki z powrotem średnikami i parsujemy poprawnie jako zwykły wiersz z przecinkami."""
+    cells = next(csv.reader([line], delimiter=";"), [])
+    while cells and not cells[-1].strip():
+        cells.pop()
+    return next(csv.reader([";".join(cells)], delimiter=","), [])
+
+
+def _align_row(row: list[str], header_len: int, artists_idx: int | None) -> list[str]:
+    """Wyrównuje wiersz do liczby kolumn nagłówka. Nadmiarowe komórki to prawie zawsze artyści, którzy
+    „wylali się" na kolejne kolumny — zostają scaleni z powrotem w jedną komórkę artystów."""
+    while len(row) > header_len and not row[-1].strip():  # puste kolumny doklejone na końcu
+        row = row[:-1]
+    if len(row) > header_len and artists_idx is not None:
+        extra = len(row) - header_len
+        merged = ";".join(c.strip() for c in row[artists_idx : artists_idx + extra + 1] if c.strip())
+        row = row[:artists_idx] + [merged] + row[artists_idx + extra + 1 :]
+    if len(row) < header_len:
+        row = row + [""] * (header_len - len(row))
+    return row
+
+
 def parse_exportify_csv(content: str) -> list[dict]:
-    """Parsuje CSV z Exportify (automatycznie wykrywa ',' lub ';', obsługuje BOM i sklejone pliki)."""
-    cleaned_text = (content or "").lstrip("\ufeff")
-    first_line = next((ln for ln in cleaned_text.splitlines() if ln.strip()), "")
-    if first_line.count(";") > first_line.count(","):
-        delimiter = ";"
-    elif first_line.count("\t") > first_line.count(","):
-        delimiter = "\t"
+    """Parsuje CSV z Exportify albo wyeksportowany ze SpotiFlow.
+
+    Radzi sobie z: BOM-em, separatorami `,` `;` tab, sklejonymi plikami (powtórzone nagłówki),
+    polskim przecinkiem dziesiętnym, artystami rozlanymi na kolejne kolumny oraz wierszami zapisanymi
+    przez Excela jako jedna komórka. Kolumny rozpoznaje po nazwach, nie po pozycji."""
+    text = (content or "").lstrip("\ufeff")
+    lines = [ln for ln in text.splitlines() if ln.strip().strip(";")]
+    if not lines:
+        return []
+
+    # Czy w pliku są wiersze zapisane jako jedna komórka? (URI bez zamykającego cudzysłowu, dalej przecinek)
+    wrapped = any(_WRAPPED_LINE_RE.match(ln) for ln in lines)
+
+    header_map: dict[str, int] = {}
+    header_len = 0
+    parsed: list[list[str]] = []
+
+    if wrapped:
+        for ln in lines:
+            if _TRACK_ID_RE.search(ln[:60]) and ln.lstrip().startswith(('"spotify:track:', "spotify:track:")):
+                parsed.append(_rebuild_wrapped_line(ln) if _WRAPPED_LINE_RE.match(ln) else
+                              next(csv.reader([ln], delimiter=","), []))
+            else:
+                parsed.append(_split_header_line(ln))
     else:
-        delimiter = ","
+        first = lines[0]
+        commas, semis, tabs = first.count(","), first.count(";"), first.count("\t")
+        delim = ";" if semis > commas and semis >= tabs else ("\t" if tabs > commas else ",")
+        parsed = list(csv.reader(io.StringIO("\n".join(lines)), delimiter=delim))
 
-    reader = csv.DictReader(io.StringIO(cleaned_text), delimiter=delimiter)
-    rows: list[dict] = []
-
-    for raw in reader:
-        uri = (raw.get("Track URI") or raw.get("\ufeffTrack URI") or "").strip()
-        if not uri.startswith("spotify:track:"):
+    rows_by_id: dict[str, dict] = {}
+    for cells in parsed:
+        if not cells or not any(c.strip() for c in cells):
             continue
-        track_id = uri.split(":")[-1].strip()
-        if not track_id:
+        first_cell = cells[0].strip().strip('"').lstrip("\ufeff")
+        if not first_cell.startswith("spotify:track:"):
+            detected = _detect_header_map(cells)
+            if "uri" in detected or "name" in detected:  # (powtórzony) nagłówek
+                header_map, header_len = detected, len(cells)
             continue
+        if not header_map:
+            continue  # dane przed jakimkolwiek nagłówkiem — nie wiemy, co jest czym
 
-        artists_raw = (raw.get("Artist Name(s)") or "").strip()
-        artists = [a.strip() for a in artists_raw.split(";") if a.strip()] or ["Unknown Artist"]
+        cells = _align_row(cells, header_len, header_map.get("artists"))
 
-        release_year = _parse_release_year(raw.get("Release Date") or "")
+        def val(field: str) -> str:
+            idx = header_map.get(field)
+            return cells[idx].strip() if idx is not None and idx < len(cells) else ""
 
-        dur_raw = (raw.get("Duration (ms)") or "").strip()
-        duration_ms = _parse_int(dur_raw, 0)
+        m = _TRACK_ID_RE.search(val("uri") or first_cell)
+        if not m:
+            continue
+        track_id = m.group(1)
 
-        genres_raw = (raw.get("Genres") or "").strip()
-        tags = list(dict.fromkeys(g.strip().lower() for g in genres_raw.split(",") if g.strip()))
+        artists = [a.strip() for a in _ARTIST_SPLIT_RE.split(val("artists") or val("primary_artist")) if a.strip()]
+        artists = list(dict.fromkeys(artists)) or ["Unknown Artist"]
+        primary = val("primary_artist") or artists[0]
+        if primary not in artists:
+            artists.insert(0, primary)
 
-        bpm = _parse_float(raw.get("Tempo"))
+        tags = list(dict.fromkeys(g.strip().lower() for g in re.split(r"[,;]+", val("tags")) if g.strip()))
+        bpm = _parse_float(val("bpm"))
         if bpm is not None and bpm <= 0:
             bpm = None
 
-        rows.append({
+        row = {
             "id": track_id,
-            "uri": uri,
-            "name": (raw.get("Track Name") or "Unknown Track").strip(),
+            "uri": f"spotify:track:{track_id}",
+            "name": val("name") or "Unknown Track",
             "artists": artists,
-            "primary_artist": artists[0],
-            "album_name": (raw.get("Album Name") or "").strip(),
-            "release_year": release_year,
-            "duration_ms": duration_ms,
-            "isrc": (raw.get("ISRC") or "").strip() or None,
+            "primary_artist": primary,
+            "album_name": val("album"),
+            "release_year": _parse_release_year(val("year")),
+            "duration_ms": _parse_int(val("duration"), 0),
+            "isrc": val("isrc") or None,
             "tags": tags,
             "bpm": bpm,
-            "valence": _parse_float(raw.get("Valence"), 0.0, 1.0),
-            "energy": _parse_float(raw.get("Energy"), 0.0, 1.0),
-            "danceability": _parse_float(raw.get("Danceability"), 0.0, 1.0),
-            "acousticness": _parse_float(raw.get("Acousticness"), 0.0, 1.0),
-            "instrumentalness": _parse_float(raw.get("Instrumentalness"), 0.0, 1.0),
-            "speechiness": _parse_float(raw.get("Speechiness"), 0.0, 1.0),
-            "liveness": _parse_float(raw.get("Liveness"), 0.0, 1.0),
-            "loudness": _parse_float(raw.get("Loudness"), -60.0, 5.0),
-            "key": _parse_int(raw.get("Key"), 0, 11),
-            "mode": _parse_int(raw.get("Mode"), 0, 1),
-            "time_signature": _parse_int(raw.get("Time Signature"), 1, 7),
-            "popularity": _parse_int(raw.get("Popularity"), 0, 100),
-            "explicit": _parse_bool(raw.get("Explicit")),
-            "label": (raw.get("Record Label") or "").strip(),
-        })
-    return rows
+            "valence": _parse_float(val("valence"), 0.0, 1.0),
+            "energy": _parse_float(val("energy"), 0.0, 1.0),
+            "danceability": _parse_float(val("danceability"), 0.0, 1.0),
+            "acousticness": _parse_float(val("acousticness"), 0.0, 1.0),
+            "instrumentalness": _parse_float(val("instrumentalness"), 0.0, 1.0),
+            "speechiness": _parse_float(val("speechiness"), 0.0, 1.0),
+            "liveness": _parse_float(val("liveness"), 0.0, 1.0),
+            "loudness": _parse_float(val("loudness"), -60.0, 5.0),
+            "key": _parse_int(val("key"), 0, 11),
+            "mode": _parse_int(val("mode"), 0, 1),
+            "time_signature": _parse_int(val("time_signature"), 1, 7),
+            "popularity": _parse_int(val("popularity"), 0, 100),
+            "explicit": _parse_bool(val("explicit")),
+            "label": val("label"),
+        }
+        prev = rows_by_id.get(track_id)
+        if prev is None:
+            rows_by_id[track_id] = row
+        else:  # ten sam utwór w kilku plikach: uzupełniamy braki
+            for k, v in row.items():
+                if prev.get(k) in (None, "", []) and v not in (None, "", []):
+                    prev[k] = v
+            prev["tags"] = list(dict.fromkeys((prev.get("tags") or []) + (row.get("tags") or [])))
+
+    return list(rows_by_id.values())
 
 async def _deezer_get(client: httpx.AsyncClient, path: str, params: dict | None = None) -> dict:
     for attempt in range(4):

@@ -1,7 +1,0 @@
-{
-  "spotify_client_id": "",
-  "spotify_client_secret": "",
-  "redirect_uri": "http://127.0.0.1:8888/callback",
-  "lastfm_api_key": "",
-  "port": 8888
-}

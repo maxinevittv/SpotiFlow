@@ -1,6 +1,6 @@
 # SpotiFlow — porządek w playlistach Spotify i odkrywanie nowej muzyki
 
-SpotiFlow to program, który uruchamiasz **u siebie na komputerze**. Pobiera Twoje playlisty ze Spotify (nawet kilka tysięcy utworów), sprawdza gatunki, tempo i nastrój każdego utworu, a potem **układa z nich nowe, spójne tematycznie playlisty** — np. osobno „spokojne i smutne", „adrenalina na siłownię", „japońskie", „klasyka". Gotowe playlisty jednym kliknięciem zapisuje na Twoim koncie Spotify. Potrafi też znaleźć **nowe piosenki w klimacie wybranej playlisty**.
+SpotiFlow to program, który uruchamiasz **u siebie na komputerze**. Pobiera Twoje playlisty ze Spotify (nawet kilka tysięcy utworów), sprawdza gatunki, tempo i nastrój każdego utworu, a potem **układa z nich nowe, spójne tematycznie playlisty** — np. osobno „spokojne i smutne", „adrenalina na siłownię", „japońskie", „klasyka". Gotowe playlisty jednym kliknięciem zapisuje na Twoim koncie Spotify. Potrafi też znaleźć **nowe piosenki w klimacie wybranej playlisty**, wyjaśnić, **dlaczego część utworów została odrzucona**, i pokazać **statystyki Twojej biblioteki** (czas muzyki, nastroje, dekady, kraje wykonawców, duplikaty między playlistami).
 
 > **Skrót dla niecierpliwych:** zainstaluj → utwórz własną „aplikację" na stronie Spotify (5 min) → zaloguj się → zaznacz playlisty → kliknij **Analizuj**. Wszystko poza tym (klucz OpenRouter, pliki Exportify) jest opcjonalne, ale **mocno poprawia wyniki** — opisane niżej.
 
@@ -40,7 +40,7 @@ Nie musisz umieć programować. Wszystkie polecenia poniżej da się skopiować 
 ## 2. Instalacja (Windows)
 
 ### Sposób 1 — plik `SpotiFlow.exe` (najprościej)
-`SpotiFlow.exe` w zakładce *Releases*  pobierz go, kliknij dwukrotnie i gotowe. Otworzy się czarne okno konsoli i przeglądarka z programem pod adresem `http://127.0.0.1:8888`.
+Jeśli ktoś udostępnił Ci gotowy `SpotiFlow.exe` (np. w zakładce *Releases* na GitHubie): pobierz go, kliknij dwukrotnie i gotowe. Otworzy się czarne okno konsoli i przeglądarka z programem pod adresem `http://127.0.0.1:8888`.
 **Nie zamykaj czarnego okna**, dopóki korzystasz z programu — jego zamknięcie wyłącza SpotiFlow.
 
 ### Sposób 2 — z kodu źródłowego (jedno kliknięcie po przygotowaniu)
@@ -87,6 +87,9 @@ Spotify wymaga, żebyś utworzył własną „aplikację" — to tylko formalno�
 3. W SpotiFlow na ekranie wyboru playlist kliknij **📂 Wgraj CSV z Exportify** i wskaż **jeden lub kilka** plików naraz. Program obsługuje pliki z przecinkami i ze średnikami (Excel po polsku).
 4. Zobaczysz podsumowanie, ile utworów wczytano i ile miało pełne dane. To wystarczy zrobić **raz** (i ponownie, gdy dodasz do playlist dużo nowych utworów).
 
+> **Najlepiej wgrywaj pliki prosto z Exportify, bez otwierania ich w Excelu.** Gdy plik został otwarty i zapisany w Excelu, bywa uszkodzony: wiersze lądują w jednej komórce, a utwory z kilkoma wykonawcami „rozlewają się" na kolejne kolumny. SpotiFlow potrafi takie pliki naprawić (rozpoznaje kolumny po nazwach, nie po pozycji, i skleja wykonawców z powrotem), ale oryginał jest zawsze pewniejszy.
+> Wczytywane są **wszystkie** kolumny: gatunki, tempo, valence, energy, taneczność, akustyczność, instrumentalność, mowność, „na żywo", głośność, tonacja, tryb, metrum, popularność, explicit i wytwórnia. Pliki wyeksportowane ze SpotiFlow (**📥 Master CSV**) też można wczytać z powrotem.
+
 *Ważne:* CSV uzupełnia dane utworów, które i tak są w Twoich playlistach. Nie dodaje nowych playlist do programu — te nadal pobierasz ze Spotify.
 
 ### C. Model AI przez OpenRouter (zalecane, grosze)
@@ -103,7 +106,7 @@ Spotify wymaga, żebyś utworzył własną „aplikację" — to tylko formalno�
    - **Model:** nazwa modelu z OpenRouter, np. `z-ai/glm-5.3-flash` (bardzo tani, domyślny) lub Claude Haiku (lepiej zna mniej popularne utwory i lepiej wymyśla nazwy; dokładną nazwę skopiuj ze strony modelu na openrouter.ai/models).
 5. Kliknij **Zapisz ustawienia**.
 
-**Który model wybrać?** Im mocniejszy model, tym lepiej, lepiej kojarzy mniej popularne piosenki i artystów, a do tego trafniej wymyśla nazwy; tańsze modele częściej odpowiadają „nie znam". Zacznij od taniego, a jeśli wyniki Cię nie zadowolą, zmień model w tym samym polu. Oceny zapisują się w pamięci podręcznej, więc za ten sam utwór nie płacisz dwa razy.
+**Który model wybrać?** Im mocniejszy model, tym lepiej zna mniej popularne utwory i trafniej wymyśla nazwy; tańsze modele częściej odpowiadają „nie znam". Zacznij od taniego, a jeśli wyniki Cię nie zadowolą, zmień model w tym samym polu. Oceny zapisują się w pamięci podręcznej, więc za ten sam utwór nie płacisz dwa razy.
 
 > Możesz użyć też innego dostawcy zgodnego z OpenAI (wpisz jego adres API) albo bezpośrednio API Anthropic (`https://api.anthropic.com`).
 
@@ -125,7 +128,43 @@ Spotify wymaga, żebyś utworzył własną „aplikację" — to tylko formalno�
    - 🎲 wylosować inną nazwę playlisty,
    - **Odkryj podobne** — znaleźć nowe utwory w tym samym klimacie.
 9. Przycisk **✨ Wymyśl nazwy** nadaje nazwy wszystkim playlistom naraz (wymaga klucza OpenRouter). **⚡ Przelicz układ natychmiast** układa grupy od nowa bez ponownego pobierania danych — użyj, gdy zmienisz liczbę playlist, limity albo wykluczenia.
-10. Zaznacz playlisty, które Ci się podobają, i kliknij **💾 Zapisz zaznaczone na Spotify**. Pojawią się na Twoim koncie (domyślnie jako prywatne).
+10. **📥 Master CSV** zapisuje jeden plik ze **wszystkimi unikalnymi utworami** z analizy i pełnymi danymi (29 kolumn: Exportify, nasze oceny nastroju, źródło oceny, playlisty źródłowe). Każda playlista ma też własny przycisk eksportu CSV. Pliki otwierają się w Excelu (separator `;`) i można je wczytać z powrotem do SpotiFlow.
+11. Zaznacz playlisty, które Ci się podobają, i kliknij **💾 Zapisz zaznaczone na Spotify**. Pojawią się na Twoim koncie (domyślnie jako prywatne).
+
+### 🔍 Dlaczego odrzucone? (panel pod playlistami)
+
+Pod propozycjami playlist jest panel z **każdym utworem, który nie trafił do żadnej playlisty**, razem z powodem:
+wykluczony gatunkiem (którym), wynik poniżej progu, brak danych audio, utwór pominięty przez AI albo grupa zbyt mała.
+
+- **Pasek pokrycia** pokazuje, jaki procent utworów ma dane audio z Exportify. Mało danych to najczęstsza przyczyna odrzuceń.
+- **Filtry:** wg powodu (przyciski), wg artysty/tytułu oraz „tylko bez danych audio".
+- **📥 Odrzucone CSV** eksportuje całą listę z powodami. **📥 Brakujące dane audio CSV** daje utwory, które warto wgrać przez Exportify.
+- **Czułość progu** (suwak przy opcjach) obniża wymagany wynik. Pod panelem zobaczysz podgląd, ile utworów odzyskasz; zastosujesz to przyciskiem **⚡ Przelicz układ natychmiast**.
+- **Reguła artysty:** jeśli większość utworów artysty trafiła do jednej playlisty, jego odrzucone utwory dołączają do niej automatycznie (można wyłączyć).
+- **Ręczne przypisanie:** przy odrzuconym utworze wybierz **📌 Dodaj do grupy…**, a przyciskiem **👤 Artysta** dodasz do tej grupy wszystkie jego odrzucone utwory.
+
+### 👯 Duplikaty i utwory-pomosty
+
+Panel pod „Dlaczego odrzucone?" pokazuje utwory, które **powtarzają się w Twoich playlistach** (kilka playlist albo kilka kopii w jednej). Polubione utwory nie liczą się jako osobna playlista, bo prawie każdy utwór jest też polubiony.
+
+- **📥 Duplikaty CSV:** Tytuł, Wykonawca, Liczba wystąpień, Liczba playlist, Playlisty, URI.
+- **👯 Utwórz playlistę z pomostów:** zapisuje na Spotify playlistę z utworów obecnych w co najmniej 2, 3, 4 lub 5 playlistach (próg wybierasz sam). To dobry sposób, żeby przesłuchać „utwory łączące" Twoje gusta.
+- SpotiFlow **niczego nie usuwa** z Twoich playlist.
+- Do tego raportu zaznaczaj tylko playlisty źródłowe. Jeśli zaznaczysz też playlisty wcześniej stworzone przez SpotiFlow, każdy utwór wyjdzie jako „pomost".
+
+### 📊 Audio DNA (statystyki biblioteki)
+
+Panel na dole wyników. Liczy statystyki z unikalnych utworów wszystkich zaznaczonych playlist:
+
+- **Czas muzyki** (np. „9 dni, 6 godz., 8 min ciągłego grania bez powtórek").
+- **Nastrój (valence)** i **energia** w trzech przedziałach. Liczone tylko z utworów z danymi audio lub oceną AI, a panel pisze, z ilu utworów wynik pochodzi.
+- **Wehikuł czasu:** rozkład wg dekad. To rok wydania *albumu*, więc składanki i reedycje zawyżają nowsze lata.
+- **🌍 Skąd jest Twoja muzyka:** top 8 krajów wykonawców z flagami (patrz niżej).
+- **Osobisty hymn:** utwory występujące w największej liczbie Twoich playlist.
+- **Top 5 artystów** wg liczby unikalnych utworów.
+
+**Kraje wykonawców.** Tagi gatunkowe prawie nigdy nie podają kraju, więc program pyta model AI o kraj pochodzenia **wykonawcy** (nie języka piosenki). Kliknij **🤖 Rozpoznaj kraje wykonawców (AI)**: jedno zapytanie obejmuje ok. 60 artystów, więc tysiąc wykonawców to kilkanaście–kilkadziesiąt zapytań i 1–2 minuty. Wymaga klucza z kroku C.
+Wynik jest zapisywany na stałe i każdy artysta jest sprawdzany tylko raz; kolejne kliknięcia dopytują tylko nowych. Dla artystów, których AI nie rozpozna, program używa tagów (polski, japoński, koreański, francuski, niemiecki, latino).
 
 **Zakładka ✨ Odkrywaj nową muzykę:** wybierz źródło inspiracji (zaznaczone playlisty albo Twoi najczęściej słuchani artyści) i kliknij **Szukaj nowych utworów**. Dostaniesz propozycje spoza Twojej biblioteki z 30-sekundowym odsłuchem. Po kliknięciu **Odkryj podobne** przy konkretnej grupie program bierze pod uwagę jej nastrój — smutna grupa nie dostanie wesołych propozycji.
 
@@ -143,7 +182,7 @@ Spotify wymaga, żebyś utworzył własną „aplikację" — to tylko formalno�
 
 **Oszczędzanie czasu i pieniędzy:**
 - Wyniki (gatunki, nastroje, oceny AI) **zapisują się na dysku** (`data/cache.db`). Każdy utwór jest oceniany tylko raz, więc kolejne analizy są szybkie i prawie darmowe.
-- **Nie zaznaczaj „Odśwież cache"**, chyba że naprawdę chcesz wszystko pobrać i ocenić od nowa (np. po zmianie modelu AI na lepszy). Odświeżenie jest wolne i może spowodować blokadę ze strony Spotify na kilka godzin.
+- **Nie zaznaczaj „Odśwież cache"**, chyba że naprawdę chcesz wszystko pobrać i ocenić od nowa (np. po zmianie modelu AI na lepszy). Odświeżenie jest wolne i może spowodować blokadę ze strony Spotify.
 - **„Pobierz też BPM"** jest wolniejsze. Jeśli wgrałeś CSV z Exportify, tempo już masz i ta opcja jest zbędna.
 - Przycisk **⚡ Przelicz układ natychmiast** w trybie *AI Moods* wysyła do modelu nowe zapytanie (grosze) — w trybach offline (*Nastroje*, *Gatunki*, *Auto*) jest całkowicie bezpłatny.
 
@@ -152,7 +191,7 @@ Spotify wymaga, żebyś utworzył własną „aplikację" — to tylko formalno�
 - Odznacz **„Powtarzaj utwory w pasujących klimatach"**, jeśli chcesz, żeby każdy utwór był tylko w jednej playliście; zaznacz, jeśli zależy Ci na pełniejszych playlistach.
 - **Limity** (maks. utworów / maks. czasu) przydają się do playlist „na trening" itp. Po przekroczeniu limitu możesz podzielić playlistę na części (cz. 1, cz. 2…) albo przyciąć do najlepiej dopasowanych utworów.
 - Gdy jakiś utwór ciągle trafia nie tam, gdzie trzeba, kliknij **🚫** — program zapamięta. Licznik zapamiętanych poprawek widać nad wynikami (**Wyczyść** je cofa).
-- Wyklucz gatunki, których nie chcesz słuchać razem z resztą (osobne przełączniki: metal, klasyka, OST z gier i filmów, japońskie, polskie, elektronika, hip-hop, wulgarne, świąteczne…).
+- Wyklucz gatunki, których nie chcesz słuchać razem z resztą (osobne przełączniki: metal, klasyka, **OST z gier i filmów**, japońskie, polskie, elektronika, hip-hop, wulgarne, **nagrania koncertowe**, **skity i mówione wstawki**, świąteczne…). Przełączniki „wulgarne", „koncertowe" i „skity" korzystają z danych Exportify (explicit, liveness, speechiness), więc działają dla utworów z wgranego CSV.
 
 **Jak program rozumie nastrój utworu** (warto wiedzieć, jeśli wynik Cię dziwi):
 - Najpierw bierze dane ze Spotify z CSV (brzmienie: wesołe/smutne, energia).
@@ -180,6 +219,9 @@ Spotify wymaga, żebyś utworzył własną „aplikację" — to tylko formalno�
 |---|---|
 | **Liczba playlist** | Ile grup ma powstać (dotyczy trybów *AI Moods* i *Auto*). |
 | **Min. utworów** | Grupy mniejsze niż ta liczba trafiają do „Inne klimaty". |
+| **Tylko playlisty tematyczne** | Pomija zbiorcze grupy „Różne / Inne / Brak tagów" i zostawia tylko spójne playlisty (pominięte utwory są policzone w komunikacie po analizie). |
+| **Czułość progu** | Minimalny wynik dopasowania utworu do grupy (domyślnie 2.0). Niższy próg odzyskuje więcej odrzuconych utworów; w trybie *AI Moods* dociąga pominięte mikro-grupy. |
+| **Reguła artysty** | Odrzucone utwory artysty dołączają do playlisty, w której jest większość jego utworów. |
 | **Maks. utworów / Maks. czas** | Limit rozmiaru jednej playlisty. |
 | **Po przekroczeniu limitu** | *Podziel na części* lub *Przytnij* do najlepiej dopasowanych. |
 | **Pobierz też BPM** | Dociąga tempo z zewnętrznych serwisów (wolniej). Niepotrzebne po imporcie CSV. |
@@ -192,9 +234,9 @@ Spotify wymaga, żebyś utworzył własną „aplikację" — to tylko formalno�
 
 - Program działa **lokalnie** na Twoim komputerze. Dane (cache, ustawienia) leżą w folderze `data/`. Nie ma żadnego serwera pośredniczącego.
 - Do Spotify, Deezera i iTunes wysyłane są zapytania o Twoje utwory (to ich oficjalne, publiczne usługi).
-- Jeśli użyjesz AI (OpenRouter), do dostawcy trafiają wyłącznie: **tytuł, wykonawca, album, rok i gatunki** utworów (oraz — przy nazywaniu playlist — nazwy Twoich istniejących playlist i krótkie podsumowania grup). Nie wysyłamy tokenów logowania ani danych konta.
+- Jeśli użyjesz AI (OpenRouter), do dostawcy trafiają wyłącznie: **tytuł, wykonawca, album, rok i gatunki** utworów (oraz — przy nazywaniu playlist — nazwy Twoich istniejących playlist i krótkie podsumowania grup). Przy rozpoznawaniu krajów do dostawcy trafia dodatkowo **nazwa wykonawcy i do 3 jego gatunków**. Nie wysyłamy tokenów logowania ani danych konta.
 - **Plik `data/config.json` zawiera Twoje klucze.** Nie wysyłaj go nikomu, nie wrzucaj na GitHuba i nie dołączaj do zrzutów ekranu. (W repozytorium jest już wpisany do `.gitignore`.) Jeśli udostępnisz komuś folder programu, usuń z niego `config.json` i `cache.db`.
-- **Koszty:** Spotify Premium (bez którego i tak nie zadziała), Exportify i Deezer/iTunes są darmowe. OpenRouter jest opcjonalny i płatny „za użycie" — przy tanim modelu przetworzenie całej biblioteki kosztuje grosze, a ponowne analizy tych samych utworów nic nie kosztują.
+- **Koszty:** Spotify Premium (które i tak masz), Exportify i Deezer/iTunes są darmowe. OpenRouter jest opcjonalny i płatny „za użycie" — przy tanim modelu przetworzenie całej biblioteki kosztuje grosze, a ponowne analizy tych samych utworów nic nie kosztują.
 
 ---
 
@@ -208,9 +250,12 @@ Spotify wymaga, żebyś utworzył własną „aplikację" — to tylko formalno�
 | „Model nie zwrócił poprawnych ocen" / „Klucz API został odrzucony" | Sprawdź w ⚙️ Klucze API: klucz (cały, bez spacji), adres API i **dokładną nazwę modelu** (skopiowaną z openrouter.ai/models). Kod 402 = skończyły się środki na koncie OpenRouter. |
 | Dużo utworów ma „brak oceny" / AI często odpowiada „nieznany" | Tańszy model nie zna tych utworów. Wgraj CSV z Exportify (daje dane niezależnie od modelu) albo wybierz mocniejszy model i uruchom analizę z „Odśwież cache". |
 | Smutna piosenka wciąż wpada do wesołej grupy | Dodaj klucz AI i/lub CSV z Exportify; ewentualnie kliknij 🚫 przy utworze. W trybie *AI Moods* przycisk 🚫 nie jest dostępny — użyj ✕ albo trybu *Nastroje*. |
+| Dużo utworów jest odrzuconych | Otwórz panel **🔍 Dlaczego odrzucone?** i sprawdź powody. Najczęściej brakuje danych audio (wgraj CSV z Exportify) albo próg jest za wysoki (obniż **Czułość progu**). Część „odrzuconych" to też po prostu duplikaty z kilku playlist. |
+| Kraje wykonawców są „nieustalone" | Przycisk **🤖 Rozpoznaj kraje wykonawców (AI)** wymaga klucza z kroku C. Model zapisuje „nieustalone" dla artystów, których nie zna (np. kompilacje), i nie pyta o nich drugi raz. |
 | Mapa nastrojów jest pusta lub „zbita" w środku | Utwory nie mają jeszcze oceny nastroju. Wgraj CSV z Exportify lub dodaj klucz AI i przeanalizuj ponownie. |
 | Czarne okno znika od razu / `python` nie jest rozpoznawany | Zainstaluj Pythona od nowa i zaznacz **Add python.exe to PATH**, potem uruchom `Uruchom SpotiFlow.bat` ponownie. |
 | Strona nie otwiera się sama | Wejdź ręcznie na `http://127.0.0.1:8888`. Jeśli port jest zajęty, zmień go w pliku `data/config.json` (`"port"`) i w Redirect URI. |
+| Wgrałem CSV z Exportify i nic się nie zmieniło / dziwne dane | Wgraj plik ponownie (dane się aktualizują, nic nie dubluje). Jeśli plik był zapisany w Excelu, spróbuj pobrać go jeszcze raz z Exportify. |
 | Chcę zacząć od zera | Zamknij program i usuń plik `data/cache.db` (zniknie pamięć podręczna ocen — ocenianie AI zacznie się od nowa i znów kosztuje grosze). |
 
 ---
@@ -228,7 +273,9 @@ Spotify wymaga, żebyś utworzył własną „aplikację" — to tylko formalno�
 
 **Zmienne środowiskowe (plik `.env` w głównym folderze, opcjonalnie):** `SPOTIFY_CLIENT_ID`, `SPOTIFY_REDIRECT_URI`, `LASTFM_API_KEY`, `LLM_API_KEY` (lub `OPENROUTER_API_KEY`), `LLM_BASE_URL`, `LLM_MODEL`, `PORT`. Ustawienia z `data/config.json` mają pierwszeństwo.
 
-**Struktura:** `app/` (FastAPI: `main.py`, `clustering.py`, `mood.py`, `enrichment.py`, `discovery.py`, `spotify.py`, `db.py`), `static/` (interfejs), `data/` (cache i ustawienia), `tests/`.
+**Struktura:** `app/` (FastAPI: `main.py`, `clustering.py`, `mood.py`, `enrichment.py`, `discovery.py`, `spotify.py`, `db.py`, `insights.py`, `regions.py`), `static/` (interfejs), `data/` (cache i ustawienia), `tests/`.
+
+**Statystyki i kraje:** `app/insights.py` liczy Audio DNA i duplikaty z surowych wierszy bazy (bez sieci), a `app/regions.py` rozpoznaje kraj wykonawcy przez LLM i zapisuje go w tabeli `artist_region` w `data/cache.db`. Endpointy: `POST /api/insights` i `POST /api/insights/countries`.
 
 **Testy:** `.\.venv\Scripts\python.exe -m pytest -q`
 
